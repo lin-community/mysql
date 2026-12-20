@@ -49,13 +49,13 @@ def MysqlPool {
 		MysqlPool{
 			config: cfg
 			state: Mutex[MysqlPoolState].New(MysqlPoolState{
-			idle: empty
-			activeIds: active
-			nextConnId: 1
-			maxOpen: openCap
-			maxIdle: idleCap
-			closed: false
-		})
+				idle: empty
+				activeIds: active
+				nextConnId: 1
+				maxOpen: openCap
+				maxIdle: idleCap
+				closed: false
+			})
 		}
 	}
 
