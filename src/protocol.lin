@@ -585,9 +585,50 @@ pub fun EncodeComStmtExecute(stmtId: U32, params: List[MysqlValue]) -> List[U8] 
 pub struct MysqlRow {
 	pub columns: List[ColumnDefinition41]
 	pub values: List[MysqlValue]
+	/// Cached exact-name column index (built by `MysqlRow.New` / result decoding; internal).
+	pub colIndex: Map[String, I64] = [:]
+	/// Cached ASCII-lowercased column index (first matching column per folded name; internal).
+	pub colIndexFold: Map[String, I64] = [:]
+}
+
+/// Builds exact-match and ASCII-lowercased column-name index maps for `columns`.
+///
+/// First occurrence wins, matching the linear scan order of `ColumnIndex`.
+fun BuildColumnIndexMaps(columns: List[ColumnDefinition41]) -> struct(Map[String, I64], Map[String, I64]) {
+	let exact: Map[String, I64] = [:]
+	let fold: Map[String, I64] = [:]
+	var i: I64 = 0
+	for i < columns.Len() {
+		let colName = columns[i].name
+		if !exact.Has(colName) {
+			exact.Set(colName, i)
+		}
+		let lower = AsciiLower(colName)
+		if !fold.Has(lower) {
+			fold.Set(lower, i)
+		}
+		i += 1
+	}
+	.(exact, fold)
+}
+
+/// Creates a `MysqlRow` pre-indexed by column name.
+fun MakeMysqlRow(columns: List[ColumnDefinition41], values: List[MysqlValue], exact: Map[String, I64], fold: Map[String, I64]) -> MysqlRow {
+	MysqlRow{
+		columns: columns
+		values: values
+		colIndex: exact
+		colIndexFold: fold
+	}
 }
 
 def MysqlRow {
+	/// Constructs a row with cached column-name indexes for fast `ColumnIndex` lookups.
+	pub fun New(columns: List[ColumnDefinition41], values: List[MysqlValue]) -> MysqlRow {
+		let maps = BuildColumnIndexMaps(columns)
+		MakeMysqlRow(columns, values, maps.0, maps.1)
+	}
+
 	/// Returns the number of columns in this row.
 	pub fun Len(self) -> I64 {
 		self.values.Len()
@@ -595,9 +636,21 @@ def MysqlRow {
 
 	/// Looks up a column index by name (case-sensitive first, then ASCII case-insensitive).
 	///
-	/// Case-insensitive matching compares bytes directly without allocating lowercase copies.
+	/// Rows created by `MysqlRow.New` or by query decoding use a prebuilt column-name
+	/// index (O(1)); rows built via a struct literal fall back to a linear scan.
+	/// Case-insensitive matching folds ASCII bytes without allocating a lowercase copy
+	/// of each column name.
 
 	pub fun ColumnIndex(self, name: String) -> ?I64 {
+		if self.colIndexFold.Len() > 0 || self.colIndex.Len() > 0 {
+			if let .Some(idx) = self.colIndex.Get(name) {
+				return .Some(idx)
+			}
+			if let .Some(idx) = self.colIndexFold.Get(AsciiLower(name)) {
+				return .Some(idx)
+			}
+			return .None
+		}
 		var i: I64 = 0
 		for i < self.columns.Len() {
 			if self.columns[i].name == name { return .Some(i) }

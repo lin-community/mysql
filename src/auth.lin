@@ -69,6 +69,33 @@ fun SliceBytes(src: List[U8], start: I64, end: I64) -> List[U8] {
 	out
 }
 
+/// Appends all bytes of a `String` payload to `dst`.
+///
+/// WORKAROUND(lin): std `List[T]` has no bulk append/preallocation API yet
+/// (see `LIN_ISSUES.md` ISSUE-019), so bytes are appended in a tight loop.
+/// Replace with a bulk list append once std exposes one.
+fun AppendStringBytes(dst: List[U8], s: String) {
+	let bytes = s.Bytes()
+	let n = bytes.Len()
+	var i: I64 = 0
+	for i < n {
+		dst.Push(bytes[i])
+		i += 1
+	}
+}
+
+/// Appends all bytes of `src` to `dst`.
+///
+/// WORKAROUND(lin): see `LIN_ISSUES.md` ISSUE-019 (no std `List[T]` bulk append).
+fun AppendBytes(dst: List[U8], src: List[U8]) {
+	let n = src.Len()
+	var i: I64 = 0
+	for i < n {
+		dst.Push(src[i])
+		i += 1
+	}
+}
+
 fun XorEqualLen(a: List[U8], b: List[U8]) -> List[U8] {
 	let n = if a.Len() < b.Len() { a.Len() } else { b.Len() }
 	let out: List[U8] = []
@@ -378,7 +405,7 @@ fun BigUintSubInPlace(a: List[U32], b: List[U32]) {
 	var i: I64 = 0
 	for i < na {
 		let av = a[i] as U64
-		let bv = if i < nb { b[i] as U64 } else { 0 as U64 } + borrow
+		let bv = (if i < nb { b[i] as U64 } else { 0 as U64 }) + borrow
 		if av >= bv {
 			a.Set(i, (av - bv) as U32)
 			borrow = 0 as U64

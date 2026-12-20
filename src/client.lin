@@ -171,6 +171,7 @@ pub struct MysqlConn {
 	closed: Bool
 	poolId: I64
 	stmtCache: Map[String, PreparedStmt]
+	stmtCacheOrder: List[String]
 }
 
 def MysqlConn {
@@ -201,6 +202,7 @@ def MysqlConn {
 
 		let emptyBuf: List[U8] = []
 		let stmtCache: Map[String, PreparedStmt] = [:]
+		let stmtCacheOrder: List[String] = []
 		var conn = MysqlConn{
 			stream: stream
 			rxBuf: emptyBuf
@@ -215,6 +217,7 @@ def MysqlConn {
 			closed: false
 			poolId: 0
 			stmtCache: stmtCache
+			stmtCacheOrder: stmtCacheOrder
 		}
 
 		match conn.PerformHandshake(cfg) {
@@ -408,9 +411,23 @@ def MysqlConn {
 			return .Ok(s)
 		}
 		let stmt = try self.Prepare(sql)
-		if self.stmtCache.Len() < MAX_STMT_CACHE {
-			self.stmtCache.Set(sql, stmt)
+		if self.stmtCache.Len() >= MAX_STMT_CACHE {
+			// FIFO eviction: close the oldest server-side statement before caching a new one.
+			let oldest = self.stmtCacheOrder[0]
+			let nextOrder: List[String] = []
+			var oi: I64 = 1
+			for oi < self.stmtCacheOrder.Len() {
+				nextOrder.Push(self.stmtCacheOrder[oi])
+				oi += 1
+			}
+			self.stmtCacheOrder = nextOrder
+			if let .Some(evicted) = self.stmtCache.Get(oldest) {
+				_ = self.stmtCache.Delete(oldest)
+				try self.CloseStmt(evicted)
+			}
 		}
+		self.stmtCache.Set(sql, stmt)
+		self.stmtCacheOrder.Push(sql)
 		.Ok(stmt)
 	}
 
@@ -501,11 +518,7 @@ def MysqlConn {
 					if chunk.Len() == 0 {
 						return .Err(MysqlError.Client("mysql: unexpected EOF from server"))
 					}
-					var i: I64 = 0
-					for i < chunk.Len() {
-						self.rxBuf.Push(chunk.ByteAt(i))
-						i += 1
-					}
+					AppendStringBytes(self.rxBuf, chunk)
 				}
 				.Err(e) => return .Err(MysqlError.Client("mysql: tcp recv error: " + e))
 			}
@@ -548,18 +561,10 @@ def MysqlConn {
 			if len < MAX_PACKET_LEN {
 				// Single-packet fast path: avoid copying the chunk into an accumulator.
 				if !haveFirst { return .Ok(.(chunk, lastSeq)) }
-				var i: I64 = 0
-				for i < chunk.Len() {
-					full.Push(chunk[i])
-					i += 1
-				}
+				AppendBytes(full, chunk)
 				break
 			}
-			var i: I64 = 0
-			for i < chunk.Len() {
-				full.Push(chunk[i])
-				i += 1
-			}
+			AppendBytes(full, chunk)
 			haveFirst = true
 		}
 		.Ok(.(full, lastSeq))
@@ -872,6 +877,9 @@ def MysqlConn {
 		}
 
 		let rows: List[MysqlRow] = []
+		let colMaps = BuildColumnIndexMaps(columns)
+		let colIndex = colMaps.0
+		let colIndexFold = colMaps.1
 		var endStatus: U16 = 0 as U16
 		for {
 			let rowRes = try self.RecvPayload()
@@ -894,7 +902,7 @@ def MysqlConn {
 					.Err(e) => return .Err(MysqlError.Client(e))
 				}
 			}
-			rows.Push(MysqlRow{ columns: columns; values: vals })
+			rows.Push(MakeMysqlRow(columns, vals, colIndex, colIndexFold))
 		}
 		try self.DrainMoreResults(endStatus)
 		.Ok(QueryResult{ columns: columns; rows: rows })

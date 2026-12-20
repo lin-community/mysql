@@ -61,8 +61,11 @@ def MysqlPool {
 
 	/// Parses a `mysql://` DSN and creates a new `MysqlPool`.
 
-	pub fun FromDsn(dsn: String, maxIdle: I64) -> MysqlPool ! String {
-		let cfg = try ParseDsn(dsn)
+	pub fun FromDsn(dsn: String, maxIdle: I64) -> MysqlPool ! MysqlError {
+		let cfg = match ParseDsn(dsn) {
+			.Ok(c) => c
+			.Err(e) => return .Err(MysqlError.Client(e))
+		}
 		.Ok(MysqlPool.New(cfg, maxIdle))
 	}
 
