@@ -1,0 +1,164 @@
+//! Reusable MySQL connection pool (`MysqlPool`) built on `MysqlConn`.
+//!
+//! Available on all targets with `BuildTarget.HAS_NET`.
+
+@file:When(BuildTarget.HAS_NET)
+
+pub struct MysqlPool {
+	config: MysqlConfig
+	maxIdle: I64
+	idle: List[MysqlConn]
+	closed: Bool
+}
+
+def MysqlPool {
+	/// Lightweight connection pool managing idle reusable `MysqlConn` instances.
+
+	/// Creates a new `MysqlPool` with up to `maxIdle` cached idle connections.
+	pub fun New(cfg: MysqlConfig, maxIdle: I64) -> MysqlPool {
+		let cap = if maxIdle < 0 { 0 } else { maxIdle }
+		let empty: List[MysqlConn] = []
+		MysqlPool{
+			config: cfg
+			maxIdle: cap
+			idle: empty
+			closed: false
+		}
+	}
+
+	/// Parses a `mysql://` DSN and creates a new `MysqlPool`.
+
+	pub fun FromDsn(dsn: String, maxIdle: I64) -> MysqlPool ! String {
+		let cfg = try ParseDsn(dsn)
+		.Ok(MysqlPool.New(cfg, maxIdle))
+	}
+
+	/// Returns the number of currently cached idle connections in the pool.
+
+	pub fun IdleCount(self) -> I64 {
+		self.idle.Len()
+	}
+
+	/// Acquires a healthy `MysqlConn` from the pool (reusing an idle connection after `Ping`,
+	/// or dialing a new connection if none are available).
+
+	pub fun Acquire(var self) -> MysqlConn ! MysqlError {
+		if self.closed { return .Err(MysqlError.Client("mysql: pool is closed")) }
+		for self.idle.Len() > 0 {
+			var c = self.idle.Pop()
+			if !c.IsClosed() {
+				match c.Ping() {
+					.Ok(_) => return .Ok(c)
+					.Err(_) => {
+						c.Close()
+					}
+				}
+			}
+		}
+		MysqlConn.Connect(self.config)
+	}
+
+	/// Returns `conn` to the pool for reuse, or closes it if the pool is full or closed.
+
+	pub fun Release(var self, var conn: MysqlConn) {
+		if self.closed || conn.IsClosed() || self.idle.Len() >= self.maxIdle {
+			conn.Close()
+			return
+		}
+		self.idle.Push(conn)
+	}
+
+	/// Executes a SQL statement using a pooled connection, automatically returning it on completion.
+
+	pub fun Exec(var self, sql: String) -> ExecResult ! MysqlError {
+		var conn = try self.Acquire()
+		let res = conn.Exec(sql)
+		match res {
+			.Ok(ok) => {
+				self.Release(var conn)
+				.Ok(ok)
+			}
+			.Err(err) => {
+				if err.IsServerError() {
+					self.Release(var conn)
+				} else {
+					conn.Close()
+				}
+				.Err(err)
+			}
+		}
+	}
+
+	/// Executes a SQL query using a pooled connection, automatically returning it on completion.
+
+	pub fun Query(var self, sql: String) -> QueryResult ! MysqlError {
+		var conn = try self.Acquire()
+		let res = conn.Query(sql)
+		match res {
+			.Ok(ok) => {
+				self.Release(var conn)
+				.Ok(ok)
+			}
+			.Err(err) => {
+				if err.IsServerError() {
+					self.Release(var conn)
+				} else {
+					conn.Close()
+				}
+				.Err(err)
+			}
+		}
+	}
+
+	/// Executes a binary prepared statement with parameters using a pooled connection.
+
+	pub fun ExecParams(var self, sql: String, params: List[MysqlValue]) -> ExecResult ! MysqlError {
+		var conn = try self.Acquire()
+		let res = conn.ExecParams(sql, params)
+		match res {
+			.Ok(ok) => {
+				self.Release(var conn)
+				.Ok(ok)
+			}
+			.Err(err) => {
+				if err.IsServerError() {
+					self.Release(var conn)
+				} else {
+					conn.Close()
+				}
+				.Err(err)
+			}
+		}
+	}
+
+	/// Executes a binary prepared query with parameters using a pooled connection.
+
+	pub fun QueryParams(var self, sql: String, params: List[MysqlValue]) -> QueryResult ! MysqlError {
+		var conn = try self.Acquire()
+		let res = conn.QueryParams(sql, params)
+		match res {
+			.Ok(ok) => {
+				self.Release(var conn)
+				.Ok(ok)
+			}
+			.Err(err) => {
+				if err.IsServerError() {
+					self.Release(var conn)
+				} else {
+					conn.Close()
+				}
+				.Err(err)
+			}
+		}
+	}
+
+	/// Closes all cached idle connections and prevents future checkouts.
+
+	pub fun Close(var self) {
+		self.closed = true
+		for self.idle.Len() > 0 {
+			var c = self.idle.Pop()
+			c.Close()
+		}
+	}
+}

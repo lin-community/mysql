@@ -1,0 +1,746 @@
+//! Pure-Lin MySQL authentication primitives: FIPS 180-4 SHA-1, `mysql_native_password`,
+//! `caching_sha2_password`, arbitrary-precision `BigUint` modular exponentiation,
+//! ASN.1 DER SPKI/PKCS#1 PEM RSA public key parsing, and RFC 8017 RSAES-OAEP-SHA1 encryption.
+//!
+//! This module is 100% target-independent (zero OS/network/FFI dependencies).
+
+import std.encoding
+import std.hash
+
+/// Converts a `String` into a fresh `List[U8]` byte buffer (preserving arbitrary raw bytes).
+pub fun StringToBytes(s: String) -> List[U8] {
+	let out: List[U8] = []
+	var i: I64 = 0
+	for i < s.Len() {
+		out.Push(s.ByteAt(i))
+		i += 1
+	}
+	out
+}
+
+/// Converts a `List[U8]` byte buffer into a `String`.
+pub fun BytesToString(bytes: List[U8]) -> String {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < bytes.Len() {
+		sb.AppendByte(bytes[i])
+		i += 1
+	}
+	sb.Build()
+}
+
+/// Returns a lowercase hex representation of `bytes`.
+pub fun HexEncodeBytes(bytes: List[U8]) -> String {
+	let hex = "0123456789abcdef"
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < bytes.Len() {
+		let v = bytes[i] as I64
+		sb.AppendByte(hex.ByteAt(v >> 4 & 15))
+		sb.AppendByte(hex.ByteAt(v & 15))
+		i += 1
+	}
+	sb.Build()
+}
+
+fun ConcatBytes(a: List[U8], b: List[U8]) -> List[U8] {
+	let out: List[U8] = []
+	var i: I64 = 0
+	for i < a.Len() {
+		out.Push(a[i])
+		i += 1
+	}
+	i = 0
+	for i < b.Len() {
+		out.Push(b[i])
+		i += 1
+	}
+	out
+}
+
+fun SliceBytes(src: List[U8], start: I64, end: I64) -> List[U8] {
+	let out: List[U8] = []
+	var i: I64 = if start < 0 { 0 } else { start }
+	let limit = if end > src.Len() { src.Len() } else { end }
+	for i < limit {
+		out.Push(src[i])
+		i += 1
+	}
+	out
+}
+
+fun XorEqualLen(a: List[U8], b: List[U8]) -> List[U8] {
+	let n = if a.Len() < b.Len() { a.Len() } else { b.Len() }
+	let out: List[U8] = []
+	var i: I64 = 0
+	for i < n {
+		out.Push(a[i] ^ b[i])
+		i += 1
+	}
+	out
+}
+
+// ============================================================================
+// Pure-Lin FIPS 180-4 SHA-1
+// ============================================================================
+
+fun Sha1Rotl32(x: U64, n: U64) -> U64 {
+	let v = x & 0xFFFFFFFF as U64
+	(v << n | v >> 32 as U64 - n) & 0xFFFFFFFF as U64
+}
+
+fun Sha1PaddedByte(data: List[U8], msgLen: I64, totalBytes: I64, bitLen: U64, idx: I64) -> U8 {
+	if idx < msgLen { return data[idx] }
+	if idx == msgLen { return 0x80 as U8 }
+	if idx >= totalBytes - 8 {
+		let shift = ((totalBytes - 1 - idx) * 8) as U64
+		return (bitLen >> shift & 0xFF as U64) as U8
+	}
+	0 as U8
+}
+
+/// Computes the 20-byte FIPS 180-4 SHA-1 digest of `data`.
+pub fun Sha1Bytes(data: List[U8]) -> List[U8] {
+	let msgLen = data.Len()
+	let bitLen = msgLen as U64 * 8 as U64
+	let numBlocks = (msgLen + 72) / 64
+	let totalBytes = numBlocks * 64
+	let mask32 = 0xFFFFFFFF as U64
+
+	var words = Array[U64, 80].Zero()
+	var h0: U64 = 0x67452301 as U64
+	var h1: U64 = 0xEFCDAB89 as U64
+	var h2: U64 = 0x98BADCFE as U64
+	var h3: U64 = 0x10325476 as U64
+	var h4: U64 = 0xC3D2E1F0 as U64
+
+	var blk: I64 = 0
+	for blk < numBlocks {
+		let base = blk * 64
+		var t: I64 = 0
+		for t < 16 {
+			let off = base + t * 4
+			let b0 = Sha1PaddedByte(data, msgLen, totalBytes, bitLen, off) as U64
+			let b1 = Sha1PaddedByte(data, msgLen, totalBytes, bitLen, off + 1) as U64
+			let b2 = Sha1PaddedByte(data, msgLen, totalBytes, bitLen, off + 2) as U64
+			let b3 = Sha1PaddedByte(data, msgLen, totalBytes, bitLen, off + 3) as U64
+			words[t] = b0 << 24 as U64 | b1 << 16 as U64 | b2 << 8 as U64 | b3
+			t += 1
+		}
+		t = 16
+		for t < 80 {
+			words[t] = Sha1Rotl32(words[t - 3] ^ words[t - 8] ^ words[t - 14] ^ words[t - 16], 1 as U64)
+			t += 1
+		}
+
+		var a = h0
+		var b = h1
+		var c = h2
+		var d = h3
+		var e = h4
+
+		t = 0
+		for t < 80 {
+			var f: U64 = 0 as U64
+			var k: U64 = 0 as U64
+			if t < 20 {
+				f = b & c | (b ^ mask32) & d
+				k = 0x5A827999 as U64
+			} else if t < 40 {
+				f = b ^ c ^ d
+				k = 0x6ED9EBA1 as U64
+			} else if t < 60 {
+				f = b & c | b & d | c & d
+				k = 0x8F1BBCDC as U64
+			} else {
+				f = b ^ c ^ d
+				k = 0xCA62C1D6 as U64
+			}
+			let temp = Sha1Rotl32(a, 5 as U64) + f + e + k + words[t] & mask32
+			e = d
+			d = c
+			c = Sha1Rotl32(b, 30 as U64)
+			b = a
+			a = temp
+			t += 1
+		}
+
+		h0 = h0 + a & mask32
+		h1 = h1 + b & mask32
+		h2 = h2 + c & mask32
+		h3 = h3 + d & mask32
+		h4 = h4 + e & mask32
+		blk += 1
+	}
+
+	let out: List[U8] = []
+	let hs = [h0, h1, h2, h3, h4]
+	for hv in hs {
+		out.Push((hv >> 24 as U64 & 0xFF as U64) as U8)
+		out.Push((hv >> 16 as U64 & 0xFF as U64) as U8)
+		out.Push((hv >> 8 as U64 & 0xFF as U64) as U8)
+		out.Push((hv & 0xFF as U64) as U8)
+	}
+	out
+}
+
+/// Computes the 20-byte SHA-1 digest of string `data`.
+pub fun Sha1String(data: String) -> List[U8] {
+	Sha1Bytes(StringToBytes(data))
+}
+
+/// Computes the 40-character lowercase hex SHA-1 digest of `data`.
+pub fun Sha1Hex(data: String) -> String {
+	HexEncodeBytes(Sha1String(data))
+}
+
+/// Computes the 32-byte SHA-256 digest of raw byte list `data`.
+pub fun Sha256RawBytes(data: List[U8]) -> List[U8] {
+	hash.Sha256Bytes(BytesToString(data))
+}
+
+// ============================================================================
+// MySQL Authentication Scrambles
+// ============================================================================
+
+/// Computes the `mysql_native_password` scramble:
+/// `SHA1(password) XOR SHA1(nonce || SHA1(SHA1(password)))`.
+/// Returns an empty list if `password` is empty.
+pub fun ScrambleNativePassword(password: String, nonce: List[U8]) -> List[U8] {
+	if password.Len() == 0 {
+		let empty: List[U8] = []
+		return empty
+	}
+	let stage1 = Sha1String(password)
+	let stage2 = Sha1Bytes(stage1)
+	let stage3 = Sha1Bytes(ConcatBytes(nonce, stage2))
+	XorEqualLen(stage1, stage3)
+}
+
+/// Computes the `caching_sha2_password` fast-auth scramble:
+/// `XOR(SHA256(password), SHA256(SHA256(SHA256(password)) || nonce))`.
+/// Returns an empty list if `password` is empty.
+pub fun ScrambleCachingSha2(password: String, nonce: List[U8]) -> List[U8] {
+	if password.Len() == 0 {
+		let empty: List[U8] = []
+		return empty
+	}
+	let stage1 = hash.Sha256Bytes(password)
+	let stage2 = Sha256RawBytes(stage1)
+	let stage3 = Sha256RawBytes(ConcatBytes(stage2, nonce))
+	XorEqualLen(stage1, stage3)
+}
+
+/// Computes `XOR(password || 0x00, nonce)` (repeating `nonce` cyclically) used in
+/// `caching_sha2_password` RSA full-authentication.
+pub fun XorPasswordWithNonce(password: String, nonce: List[U8]) -> List[U8] {
+	let plain = StringToBytes(password)
+	plain.Push(0 as U8)
+	let nLen = nonce.Len()
+	if nLen == 0 { return plain }
+	let out: List[U8] = []
+	var i: I64 = 0
+	for i < plain.Len() {
+		out.Push(plain[i] ^ nonce[i % nLen])
+		i += 1
+	}
+	out
+}
+
+// ============================================================================
+// Pure-Lin BigUint (base 2^32, little-endian limbs) for RSA Modular Exponentiation
+// ============================================================================
+
+/// Arbitrary-precision unsigned integer represented in little-endian base `2^32` limbs.
+pub struct BigUint {
+	limbs: List[U32]
+}
+
+fun TrimLimbs(limbs: List[U32]) {
+	for limbs.Len() > 0 && limbs[limbs.Len() - 1] == 0 as U32 {
+		_ = limbs.Pop()
+	}
+}
+
+def BigUint {
+	/// Returns the integer `0`.
+	pub fun Zero() -> BigUint {
+		let limbs: List[U32] = []
+		BigUint{ limbs: limbs }
+	}
+
+	/// Returns the integer `1`.
+
+	pub fun One() -> BigUint {
+		let limbs: List[U32] = [1 as U32]
+		BigUint{ limbs: limbs }
+	}
+
+	/// Decodes an unsigned big-endian byte sequence (`OS2IP`) into a `BigUint`.
+
+	pub fun FromBeBytes(bytes: List[U8]) -> BigUint {
+		let n = bytes.Len()
+		let limbs: List[U32] = []
+		var pos = n
+		for pos > 0 {
+			var word: U32 = 0 as U32
+			var shift: U32 = 0 as U32
+			var count: I64 = 0
+			for count < 4 && pos > 0 {
+				pos -= 1
+				word = word | bytes[pos] as U32 << shift
+				shift = shift + 8 as U32
+				count += 1
+			}
+			limbs.Push(word)
+		}
+		TrimLimbs(limbs)
+		BigUint{ limbs: limbs }
+	}
+
+	/// Encodes this `BigUint` as a big-endian byte sequence zero-padded to exact `width` bytes (`I2OSP`).
+
+	pub fun ToBeBytes(self, width: I64) -> List[U8] {
+		let out: List[U8] = []
+		var i: I64 = 0
+		for i < width {
+			out.Push(0 as U8)
+			i += 1
+		}
+		var limbIdx: I64 = 0
+		var outPos = width - 1
+		for limbIdx < self.limbs.Len() && outPos >= 0 {
+			let w = self.limbs[limbIdx]
+			var bIdx: I64 = 0
+			for bIdx < 4 && outPos >= 0 {
+				let b = (w >> (bIdx * 8) as U32 & 0xFF as U32) as U8
+				out.Set(outPos, b)
+				outPos -= 1
+				bIdx += 1
+			}
+			limbIdx += 1
+		}
+		out
+	}
+
+	/// Returns `true` if this integer equals zero.
+
+	pub fun IsZero(self) -> Bool {
+		self.limbs.Len() == 0
+	}
+
+	/// Returns a deep copy of this `BigUint`.
+
+	pub fun Clone(self) -> BigUint {
+		let out: List[U32] = []
+		var i: I64 = 0
+		for i < self.limbs.Len() {
+			out.Push(self.limbs[i])
+			i += 1
+		}
+		BigUint{ limbs: out }
+	}
+
+	/// Returns the number of significant bits (`0` for zero).
+
+	pub fun BitLen(self) -> I64 {
+		let n = self.limbs.Len()
+		if n == 0 { return 0 }
+		var top = self.limbs[n - 1]
+		var bits: I64 = (n - 1) * 32
+		for top != 0 as U32 {
+			top = top >> 1 as U32
+			bits += 1
+		}
+		bits
+	}
+}
+
+/// Compares two `BigUint` values, returning `-1` if `a < b`, `0` if `a == b`, or `1` if `a > b`.
+pub fun BigUintCmp(a: BigUint, b: BigUint) -> I64 {
+	let na = a.limbs.Len()
+	let nb = b.limbs.Len()
+	if na < nb { return -1 }
+	if na > nb { return 1 }
+	var i = na - 1
+	for i >= 0 {
+		if a.limbs[i] < b.limbs[i] { return -1 }
+		if a.limbs[i] > b.limbs[i] { return 1 }
+		i -= 1
+	}
+	0
+}
+
+fun BigUintSubInPlace(a: List[U32], b: List[U32]) {
+	var borrow: U64 = 0 as U64
+	let na = a.Len()
+	let nb = b.Len()
+	var i: I64 = 0
+	for i < na {
+		let av = a[i] as U64
+		let bv = if i < nb { b[i] as U64 } else { 0 as U64 } + borrow
+		if av >= bv {
+			a.Set(i, (av - bv) as U32)
+			borrow = 0 as U64
+		} else {
+			a.Set(i, (av + 0x100000000 as U64 - bv) as U32)
+			borrow = 1 as U64
+		}
+		i += 1
+	}
+	TrimLimbs(a)
+}
+
+fun BigUintShr1InPlace(limbs: List[U32]) {
+	var carry: U32 = 0 as U32
+	var i = limbs.Len() - 1
+	for i >= 0 {
+		let v = limbs[i]
+		let nextCarry = (v & 1 as U32) << 31 as U32
+		limbs.Set(i, v >> 1 as U32 | carry)
+		carry = nextCarry
+		i -= 1
+	}
+	TrimLimbs(limbs)
+}
+
+fun BigUintShl(a: BigUint, bits: I64) -> BigUint {
+	if a.IsZero() || bits <= 0 { return a.Clone() }
+	let wordShift = bits / 32
+	let bitShift = bits % 32
+	let out: List[U32] = []
+	var i: I64 = 0
+	for i < wordShift {
+		out.Push(0 as U32)
+		i += 1
+	}
+	if bitShift == 0 {
+		i = 0
+		for i < a.limbs.Len() {
+			out.Push(a.limbs[i])
+			i += 1
+		}
+	} else {
+		let lshift = bitShift as U32
+		let rshift = (32 - bitShift) as U32
+		var carry: U32 = 0 as U32
+		i = 0
+		for i < a.limbs.Len() {
+			let v = a.limbs[i]
+			out.Push(v << lshift | carry)
+			carry = v >> rshift
+			i += 1
+		}
+		if carry != 0 as U32 {
+			out.Push(carry)
+		}
+	}
+	TrimLimbs(out)
+	BigUint{ limbs: out }
+}
+
+/// Multiplies two `BigUint` values (`a * b`).
+pub fun BigUintMul(a: BigUint, b: BigUint) -> BigUint {
+	if a.IsZero() || b.IsZero() { return BigUint.Zero() }
+	let na = a.limbs.Len()
+	let nb = b.limbs.Len()
+	let out: List[U32] = []
+	var i: I64 = 0
+	for i < na + nb {
+		out.Push(0 as U32)
+		i += 1
+	}
+	let mask32 = 0xFFFFFFFF as U64
+	i = 0
+	for i < na {
+		let ai = a.limbs[i] as U64
+		var carry: U64 = 0 as U64
+		var j: I64 = 0
+		for j < nb {
+			let prod = ai * b.limbs[j] as U64 + out[i + j] as U64 + carry
+			out.Set(i + j, (prod & mask32) as U32)
+			carry = prod >> 32 as U64
+			j += 1
+		}
+		out.Set(i + nb, (out[i + nb] as U64 + carry) as U32)
+		i += 1
+	}
+	TrimLimbs(out)
+	BigUint{ limbs: out }
+}
+
+/// Computes `a mod m`. Returns `0` if `m == 0`.
+pub fun BigUintMod(a: BigUint, m: BigUint) -> BigUint {
+	if m.IsZero() { return BigUint.Zero() }
+	if BigUintCmp(a, m) < 0 { return a.Clone() }
+	let shift = a.BitLen() - m.BitLen()
+	let rem = a.Clone()
+	let div = BigUintShl(m, shift)
+	var step: I64 = 0
+	for step <= shift {
+		if BigUintCmp(rem, div) >= 0 {
+			BigUintSubInPlace(rem.limbs, div.limbs)
+		}
+		if step < shift {
+			BigUintShr1InPlace(div.limbs)
+		}
+		step += 1
+	}
+	rem
+}
+
+/// Computes modular exponentiation `(base ^ exp) mod modulus`.
+pub fun BigUintModPow(base: BigUint, exp: BigUint, modulus: BigUint) -> BigUint {
+	if modulus.IsZero() { return BigUint.Zero() }
+	if modulus.limbs.Len() == 1 && modulus.limbs[0] == 1 as U32 {
+		return BigUint.Zero()
+	}
+	var result = BigUint.One()
+	var b = BigUintMod(base, modulus)
+	let eBits = exp.BitLen()
+	var bit: I64 = 0
+	for bit < eBits {
+		let word = exp.limbs[bit / 32]
+		let isSet = word >> (bit % 32) as U32 & 1 as U32 != 0 as U32
+		if isSet {
+			result = BigUintMod(BigUintMul(result, b), modulus)
+		}
+		if bit + 1 < eBits {
+			b = BigUintMod(BigUintMul(b, b), modulus)
+		}
+		bit += 1
+	}
+	result
+}
+
+// ============================================================================
+// ASN.1 DER SubjectPublicKeyInfo (SPKI) & PKCS#1 PEM RSA Public Key Parser
+// ============================================================================
+
+/// Parsed RSA public key consisting of big-endian unsigned modulus `n` and public exponent `e`.
+pub struct RsaPublicKey {
+	pub modulus: List[U8]
+	pub exponent: List[U8]
+}
+
+struct DerTlv {
+	tag: U8
+	valueStart: I64
+	valueEnd: I64
+	nextPos: I64
+}
+
+fun ReadDerTlv(buf: List[U8], pos: I64, limit: I64) -> DerTlv ! String {
+	if pos >= limit || pos < 0 {
+		return .Err("mysql: der: unexpected end of input")
+	}
+	let tag = buf[pos]
+	var p = pos + 1
+	if p >= limit { return .Err("mysql: der: missing length byte") }
+	let first = buf[p] as I64
+	p += 1
+	var length: I64 = 0
+	if first < 0x80 {
+		length = first
+	} else {
+		let numBytes = first & 0x7F
+		if numBytes == 0 || numBytes > 4 {
+			return .Err("mysql: der: unsupported indefinite or oversized length")
+		}
+		if p + numBytes > limit { return .Err("mysql: der: truncated length bytes") }
+		var i: I64 = 0
+		for i < numBytes {
+			length = length << 8 | buf[p + i] as I64
+			i += 1
+		}
+		p += numBytes
+	}
+	if p + length > limit {
+		return .Err("mysql: der: value exceeds container bounds")
+	}
+	.Ok(DerTlv{
+		tag: tag
+		valueStart: p
+		valueEnd: p + length
+		nextPos: p + length
+	})
+}
+
+fun StripLeadingZeroBytes(bytes: List[U8]) -> List[U8] {
+	var start: I64 = 0
+	for start < bytes.Len() - 1 && bytes[start] == 0 as U8 {
+		start += 1
+	}
+	SliceBytes(bytes, start, bytes.Len())
+}
+
+fun ParsePkcs1RsaPublicKeyDer(der: List[U8], start: I64, end: I64) -> RsaPublicKey ! String {
+	let seq = try ReadDerTlv(der, start, end)
+	if seq.tag != 0x30 as U8 {
+		return .Err("mysql: rsa: expected SEQUENCE in PKCS#1 RSAPublicKey")
+	}
+	let modTlv = try ReadDerTlv(der, seq.valueStart, seq.valueEnd)
+	if modTlv.tag != 0x02 as U8 {
+		return .Err("mysql: rsa: expected INTEGER modulus")
+	}
+	let expTlv = try ReadDerTlv(der, modTlv.nextPos, seq.valueEnd)
+	if expTlv.tag != 0x02 as U8 {
+		return .Err("mysql: rsa: expected INTEGER public exponent")
+	}
+	let modulus = StripLeadingZeroBytes(SliceBytes(der, modTlv.valueStart, modTlv.valueEnd))
+	let exponent = StripLeadingZeroBytes(SliceBytes(der, expTlv.valueStart, expTlv.valueEnd))
+	if modulus.Len() == 0 || exponent.Len() == 0 {
+		return .Err("mysql: rsa: empty modulus or exponent")
+	}
+	.Ok(RsaPublicKey{ modulus: modulus; exponent: exponent })
+}
+
+fun FindSubstr(haystack: String, needle: String, from: I64) -> I64 {
+	if needle.Len() == 0 { return from }
+	if needle.Len() > haystack.Len() { return -1 }
+	var i = if from < 0 { 0 } else { from }
+	let limit = haystack.Len() - needle.Len()
+	for i <= limit {
+		if haystack.Slice(i, i + needle.Len()) == needle { return i }
+		i += 1
+	}
+	-1
+}
+
+/// Parses a PEM-encoded RSA public key in either X.509 SPKI (`BEGIN PUBLIC KEY`) or
+/// PKCS#1 (`BEGIN RSA PUBLIC KEY`) format.
+pub fun ParseRsaPublicKeyPem(pem: String) -> RsaPublicKey ! String {
+	var isPkcs1 = false
+	var beginIdx = FindSubstr(pem, "-----BEGIN PUBLIC KEY-----", 0)
+	var bodyStart: I64 = 0
+	var endMarker = "-----END PUBLIC KEY-----"
+	if beginIdx >= 0 {
+		bodyStart = beginIdx + 26
+	} else {
+		beginIdx = FindSubstr(pem, "-----BEGIN RSA PUBLIC KEY-----", 0)
+		if beginIdx < 0 { return .Err("mysql: rsa: missing PEM PUBLIC KEY header") }
+		isPkcs1 = true
+		bodyStart = beginIdx + 30
+		endMarker = "-----END RSA PUBLIC KEY-----"
+	}
+	let endIdx = FindSubstr(pem, endMarker, bodyStart)
+	if endIdx < 0 { return .Err("mysql: rsa: missing PEM PUBLIC KEY footer") }
+	let b64Body = pem.Slice(bodyStart, endIdx)
+	let derStr = try encoding.Base64Decode(b64Body)
+	let der = StringToBytes(derStr)
+
+	if isPkcs1 { return ParsePkcs1RsaPublicKeyDer(der, 0, der.Len()) }
+
+	// X.509 SubjectPublicKeyInfo: SEQUENCE { AlgorithmIdentifier SEQUENCE, subjectPublicKey BIT STRING }
+	let outer = try ReadDerTlv(der, 0, der.Len())
+	if outer.tag != 0x30 as U8 {
+		return .Err("mysql: rsa: expected outer SPKI SEQUENCE")
+	}
+	let algId = try ReadDerTlv(der, outer.valueStart, outer.valueEnd)
+	if algId.tag != 0x30 as U8 {
+		return .Err("mysql: rsa: expected AlgorithmIdentifier SEQUENCE")
+	}
+	let bitStr = try ReadDerTlv(der, algId.nextPos, outer.valueEnd)
+	if bitStr.tag != 0x03 as U8 {
+		return .Err("mysql: rsa: expected subjectPublicKey BIT STRING")
+	}
+	if bitStr.valueEnd - bitStr.valueStart < 2 || der[bitStr.valueStart] != 0 as U8 {
+		return .Err("mysql: rsa: invalid BIT STRING unused-bits prefix")
+	}
+	ParsePkcs1RsaPublicKeyDer(der, bitStr.valueStart + 1, bitStr.valueEnd)
+}
+
+// ============================================================================
+// RFC 8017 §7.1.1 RSAES-OAEP-ENCRYPT (SHA-1 / MGF1-SHA1 / empty label)
+// ============================================================================
+
+/// RFC 8017 Appendix B.2.1 MGF1 mask generation function backed by SHA-1.
+pub fun Mgf1Sha1(seed: List[U8], maskLen: I64) -> List[U8] {
+	let out: List[U8] = []
+	var counter: U32 = 0 as U32
+	for out.Len() < maskLen {
+		let blockInput: List[U8] = []
+		var i: I64 = 0
+		for i < seed.Len() {
+			blockInput.Push(seed[i])
+			i += 1
+		}
+		blockInput.Push((counter >> 24 as U32 & 0xFF as U32) as U8)
+		blockInput.Push((counter >> 16 as U32 & 0xFF as U32) as U8)
+		blockInput.Push((counter >> 8 as U32 & 0xFF as U32) as U8)
+		blockInput.Push((counter & 0xFF as U32) as U8)
+		let digest = Sha1Bytes(blockInput)
+		var j: I64 = 0
+		for j < digest.Len() && out.Len() < maskLen {
+			out.Push(digest[j])
+			j += 1
+		}
+		counter = counter + 1 as U32
+	}
+	out
+}
+
+/// Encrypts `message` under `pubKey` using RFC 8017 RSAES-OAEP with SHA-1, MGF1-SHA1,
+/// empty label, and caller-supplied 20-byte `seed`.
+pub fun RsaOaepSha1EncryptWithSeed(pubKey: RsaPublicKey, message: List[U8], seed: List[U8]) -> List[U8] ! String {
+	let hLen: I64 = 20
+	if seed.Len() != hLen {
+		return .Err("mysql: oaep: seed must be exactly 20 bytes")
+	}
+	let k = pubKey.modulus.Len()
+	let mLen = message.Len()
+	if k < 2 * hLen + 2 || mLen > k - 2 * hLen - 2 {
+		return .Err("mysql: oaep: message too long for RSA key size")
+	}
+
+	let lHash = Sha1String("")
+	let psLen = k - mLen - 2 * hLen - 2
+	let db: List[U8] = []
+	var i: I64 = 0
+	for i < lHash.Len() {
+		db.Push(lHash[i])
+		i += 1
+	}
+	i = 0
+	for i < psLen {
+		db.Push(0 as U8)
+		i += 1
+	}
+	db.Push(1 as U8)
+	i = 0
+	for i < mLen {
+		db.Push(message[i])
+		i += 1
+	}
+
+	let dbMask = Mgf1Sha1(seed, k - hLen - 1)
+	let maskedDb = XorEqualLen(db, dbMask)
+	let seedMask = Mgf1Sha1(maskedDb, hLen)
+	let maskedSeed = XorEqualLen(seed, seedMask)
+
+	let em: List[U8] = [0 as U8]
+	i = 0
+	for i < maskedSeed.Len() {
+		em.Push(maskedSeed[i])
+		i += 1
+	}
+	i = 0
+	for i < maskedDb.Len() {
+		em.Push(maskedDb[i])
+		i += 1
+	}
+
+	let m = BigUint.FromBeBytes(em)
+	let n = BigUint.FromBeBytes(pubKey.modulus)
+	let e = BigUint.FromBeBytes(pubKey.exponent)
+	let c = BigUintModPow(m, e, n)
+	.Ok(c.ToBeBytes(k))
+}
+
+/// Encrypts `XOR(password || 0x00, nonce)` with the MySQL server's PEM RSA public key using
+/// RSAES-OAEP-SHA1 and the caller-provided 20-byte random `seed`.
+pub fun EncryptCachingSha2PasswordWithSeed(pubKeyPem: String, password: String, nonce: List[U8], seed: List[U8]) -> List[U8] ! String {
+	let pubKey = try ParseRsaPublicKeyPem(pubKeyPem)
+	let xored = XorPasswordWithNonce(password, nonce)
+	RsaOaepSha1EncryptWithSeed(pubKey, xored, seed)
+}

@@ -1,0 +1,1165 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.net
+import std.os
+import std.testing
+
+fun MakeByteRange(start: I64, count: I64) -> List[U8] {
+	let out: List[U8] = []
+	var i: I64 = 0
+	for i < count {
+		out.Push((start + i & 0xFF) as U8)
+		i += 1
+	}
+	out
+}
+
+fun BuildMockColDef(name: String, colType: U8, charset: U16, flags: U16) -> List[U8] {
+	let out: List[U8] = []
+	WriteLenEncString(out, "def")
+	WriteLenEncString(out, "testdb")
+	WriteLenEncString(out, "items")
+	WriteLenEncString(out, "items")
+	WriteLenEncString(out, name)
+	WriteLenEncString(out, name)
+	WriteLenEncInt(out, 12 as U64)
+	WriteU16Le(out, charset)
+	WriteU32Le(out, 255 as U32)
+	out.Push(colType)
+	WriteU16Le(out, flags)
+	out.Push(0 as U8) // decimals
+	out.Push(0 as U8) // filler
+	out.Push(0 as U8)
+	out
+}
+
+@Test
+fun TestPacketFramingSingleAndMultiPacket(t: ^testing.Test) {
+	// 1. Empty payload -> single 4-byte header
+	let empty: List[U8] = []
+	let framedEmpty = EncodePacket(empty, 7 as U8)
+	t.Equal(framedEmpty.Len(), 4)
+	t.Equal(framedEmpty[0], 0 as U8)
+	t.Equal(framedEmpty[1], 0 as U8)
+	t.Equal(framedEmpty[2], 0 as U8)
+	t.Equal(framedEmpty[3], 7 as U8)
+
+	match DecodePacketPayload(framedEmpty, 0) {
+		.Ok(res) => {
+			t.Equal(res.0.Len(), 0)
+			t.Equal(res.1, 7 as U8)
+			t.Equal(res.2, 4)
+		}
+		.Err(e) => t.Fail("decode empty packet failed: " + e)
+	}
+
+	// 2. Multi-packet non-multiple (20 bytes with maxChunk=8 -> 8 + 8 + 4, seq 255 -> 0 -> 1)
+	let payload20 = MakeByteRange(10, 20)
+	let framed20 = EncodePacketWithMaxChunk(payload20, 255 as U8, 8)
+	t.Equal(framed20.Len(), 4 + 8 + (4 + 8) + (4 + 4))
+	t.Equal(framed20[3], 255 as U8)
+	t.Equal(framed20[15], 0 as U8)
+	t.Equal(framed20[27], 1 as U8)
+
+	match DecodePacketPayloadWithMaxChunk(framed20, 0, 8) {
+		.Ok(res) => {
+			t.Equal(HexEncodeBytes(res.0), HexEncodeBytes(payload20))
+			t.Equal(res.1, 1 as U8)
+			t.Equal(res.2, framed20.Len())
+		}
+		.Err(e) => t.Fail("reassemble 20-byte multi-packet failed: " + e)
+	}
+
+	// 3. Multi-packet exact multiple (16 bytes with maxChunk=8 -> 8 + 8 + 0 terminator)
+	let payload16 = MakeByteRange(0xA0, 16)
+	let framed16 = EncodePacketWithMaxChunk(payload16, 5 as U8, 8)
+	t.Equal(framed16.Len(), 4 + 8 + (4 + 8) + 4)
+	t.Equal(framed16[3], 5 as U8)
+	t.Equal(framed16[15], 6 as U8)
+	t.Equal(framed16[24], 0 as U8)
+	t.Equal(framed16[27], 7 as U8)
+
+	match DecodePacketPayloadWithMaxChunk(framed16, 0, 8) {
+		.Ok(res) => {
+			t.Equal(HexEncodeBytes(res.0), HexEncodeBytes(payload16))
+			t.Equal(res.1, 7 as U8)
+			t.Equal(res.2, framed16.Len())
+		}
+		.Err(e) => t.Fail("reassemble exact-multiple multi-packet failed: " + e)
+	}
+
+	// 4. Truncated packet rejection
+	let truncated: List[U8] = [5 as U8, 0 as U8, 0 as U8, 0 as U8, 1 as U8, 2 as U8]
+	if let .Ok(_) = DecodeSinglePacket(truncated, 0) {
+		t.Fail("expected error on truncated packet payload")
+	}
+}
+
+@Test
+fun TestLenEncIntAndString(t: ^testing.Test) {
+	let vals: List[U64] = [0 as U64, 1 as U64, 250 as U64, 251 as U64, 65535 as U64, 65536 as U64, 16777215 as U64, 16777216 as U64, 0x123456789ABCDEF0 as U64]
+	let expectedLens: List[I64] = [1, 1, 1, 3, 3, 4, 4, 9, 9]
+
+	var i: I64 = 0
+	for i < vals.Len() {
+		let buf: List[U8] = []
+		WriteLenEncInt(buf, vals[i])
+		t.Equal(buf.Len(), expectedLens[i])
+		match ReadLenEncInt(buf, 0) {
+			.Ok(res) => {
+				t.Equal(res.0, vals[i])
+				t.Equal(res.1, expectedLens[i])
+			}
+			.Err(e) => t.Fail("ReadLenEncInt failed: " + e)
+		}
+		i += 1
+	}
+
+	let sbuf: List[U8] = []
+	WriteLenEncString(sbuf, "")
+	WriteLenEncString(sbuf, "hello 世界")
+	match ReadLenEncString(sbuf, 0) {
+		.Ok(r1) => {
+			t.Equal(r1.0, "")
+			match ReadLenEncString(sbuf, r1.1) {
+				.Ok(r2) => {
+					t.Equal(r2.0, "hello 世界")
+					t.Equal(r2.1, sbuf.Len())
+				}
+				.Err(e) => t.Fail("second ReadLenEncString failed: " + e)
+			}
+		}
+		.Err(e) => t.Fail("first ReadLenEncString failed: " + e)
+	}
+
+	// 0xFB and 0xFF are invalid lenenc_int prefixes
+	let badFb: List[U8] = [0xFB as U8]
+	if let .Ok(_) = ReadLenEncInt(badFb, 0) {
+		t.Fail("expected 0xFB to be rejected by ReadLenEncInt")
+	}
+	let badFf: List[U8] = [0xFF as U8]
+	if let .Ok(_) = ReadLenEncInt(badFf, 0) {
+		t.Fail("expected 0xFF to be rejected by ReadLenEncInt")
+	}
+}
+
+@Test
+fun TestSha1AndMysqlAuthScrambles(t: ^testing.Test) {
+	// FIPS 180-4 SHA-1 vectors
+	t.Equal(Sha1Hex(""), "da39a3ee5e6b4b0d3255bfef95601890afd80709")
+	t.Equal(Sha1Hex("abc"), "a9993e364706816aba3e25717850c26c9cd0d89d")
+	t.Equal(Sha1Hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"), "84983e441c3bd26ebaae4aa1f95129e5e54670f1")
+
+	let nonce = MakeByteRange(1, 20)
+
+	// Empty password produces empty auth responses
+	t.Equal(ScrambleNativePassword("", nonce).Len(), 0)
+	t.Equal(ScrambleCachingSha2("", nonce).Len(), 0)
+
+	// Cross-verified against Python hashlib reference implementation
+	let nativeResp = ScrambleNativePassword("s3cr3t!", nonce)
+	t.Equal(nativeResp.Len(), 20)
+	t.Equal(HexEncodeBytes(nativeResp), "2672d7e417d09b3735f772810a86fcde5b61e83e")
+
+	let cachingResp = ScrambleCachingSha2("s3cr3t!", nonce)
+	t.Equal(cachingResp.Len(), 32)
+	t.Equal(HexEncodeBytes(cachingResp), "c9c690b0f770cd64aa845bcc83dc482a708239dd5a7269cc3746a223685087a1")
+
+	// XorPasswordWithNonce cycles nonce for passwords longer than nonce
+	let shortNonce: List[U8] = [0xAA as U8, 0x55 as U8]
+	let xored = XorPasswordWithNonce("ABC", shortNonce)
+	t.Equal(xored.Len(), 4)
+	t.Equal(xored[0], b'A' ^ 0xAA as U8)
+	t.Equal(xored[1], b'B' ^ 0x55 as U8)
+	t.Equal(xored[2], b'C' ^ 0xAA as U8)
+	t.Equal(xored[3], 0 as U8 ^ 0x55 as U8)
+}
+
+@Test
+fun TestBigUintAndRsaOaepPemVector(t: ^testing.Test) {
+	// BigUintModPow sanity: 2^10 mod 1000 = 24
+	let b2 = BigUint.FromBeBytes([2 as U8])
+	let e10 = BigUint.FromBeBytes([10 as U8])
+	let m1000 = BigUint.FromBeBytes([0x03 as U8, 0xE8 as U8])
+	let r24 = BigUintModPow(b2, e10, m1000)
+	t.Equal(HexEncodeBytes(r24.ToBeBytes(2)), "0018")
+
+	// Small textbook RSA round-trip: p=61, q=53, n=3233, e=17, d=2753, m=65 -> c=2790 -> m=65
+	let nSmall = BigUint.FromBeBytes([0x0C as U8, 0xA1 as U8])
+	let eSmall = BigUint.FromBeBytes([17 as U8])
+	let dSmall = BigUint.FromBeBytes([0x0A as U8, 0xC1 as U8])
+	let msgSmall = BigUint.FromBeBytes([65 as U8])
+	let encSmall = BigUintModPow(msgSmall, eSmall, nSmall)
+	t.Equal(HexEncodeBytes(encSmall.ToBeBytes(2)), "0ae6") // 2790 = 0x0AE6
+	let decSmall = BigUintModPow(encSmall, dSmall, nSmall)
+	t.Equal(HexEncodeBytes(decSmall.ToBeBytes(1)), "41") // 65 = 0x41
+
+	// OpenSSL-verified 1024-bit SPKI PEM + RFC 8017 RSA-OAEP-SHA1 vector
+	let pubPem = "-----BEGIN PUBLIC KEY-----\n" + "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDBPlhFVlEwwe4HmWEp3myKoaoy\n" + "tPUnNgzy8OQ6YM4BAT9Q3azTLJ0b1OSMOAosJoED4FmvVIo/oFd+tvZoJgRW7V5k\n" + "HaIOircf/5McCq9kDo/VGPYlvq9cGCLqAwJWL+y6cGHMAT8zIhayuZglFeA+fgPU\n" + "3MgR+lGWf0Ug3yAg9QIDAQAB\n" + "-----END PUBLIC KEY-----\n"
+
+	match ParseRsaPublicKeyPem(pubPem) {
+		.Ok(pk) => {
+			t.Equal(pk.modulus.Len(), 128)
+			t.Equal(HexEncodeBytes(pk.exponent), "010001")
+			let modHex = HexEncodeBytes(pk.modulus)
+			t.Assert(modHex.StartsWith("c13e5845565130c1ee07996129de6c8a"), "modulus prefix mismatch")
+		}
+		.Err(e) => t.Fail("ParseRsaPublicKeyPem failed: " + e)
+	}
+
+	let nonce = MakeByteRange(1, 20)
+	let seed = MakeByteRange(0x10, 20)
+	let expectedCt = "9b85a6561881ae1eb06105ace669e9db75222cf9633b05ce98fb57b40cb78b2a" + "60c72772fa8fc7e8d30325b8505988fc534c3b1a43fc93b35eb5455b387d464f" + "6a3d4de312fedd45255e017e90bae543b25ca3f9f7abd90a1c25801c8bb8e5bf" + "6d19afcc23885dc6a7f229458c98c3b33fec4db77c468bef100d92f24ee9048d"
+
+	match EncryptCachingSha2PasswordWithSeed(pubPem, "MySQL8.4!Pass", nonce, seed) {
+		.Ok(ct) => {
+			t.Equal(ct.Len(), 128)
+			t.Equal(HexEncodeBytes(ct), expectedCt)
+		}
+		.Err(e) => t.Fail("EncryptCachingSha2PasswordWithSeed failed: " + e)
+	}
+}
+
+@Test
+fun TestProtocolPacketsOkErrEofHandshakeColDef(t: ^testing.Test) {
+	// 1. InitialHandshakeV10 (MySQL 8.4 caching_sha2_password)
+	let hsRaw: List[U8] = [10 as U8]
+	var i: I64 = 0
+	let ver = "8.4.4"
+	for i < ver.Len() {
+		hsRaw.Push(ver.ByteAt(i))
+		i += 1
+	}
+	hsRaw.Push(0 as U8)
+	WriteU32Le(hsRaw, 42 as U32) // connId
+	// part1 (8 bytes) + filler
+	i = 0
+	for i < 8 {
+		hsRaw.Push((0x31 + i) as U8)
+		i += 1
+	}
+	hsRaw.Push(0 as U8)
+	let caps = CLIENT_LONG_PASSWORD | CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH | CLIENT_CONNECT_WITH_DB | CLIENT_DEPRECATE_EOF | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA
+	WriteU16Le(hsRaw, (caps & 0xFFFF as U32) as U16)
+	hsRaw.Push(45 as U8) // charset
+	WriteU16Le(hsRaw, SERVER_STATUS_AUTOCOMMIT)
+	WriteU16Le(hsRaw, (caps >> 16 as U32 & 0xFFFF as U32) as U16)
+	hsRaw.Push(21 as U8) // auth_plugin_data_len
+	i = 0
+	for i < 10 {
+		hsRaw.Push(0 as U8)
+		i += 1
+	}
+	// part2 (12 salt bytes + trailing 0x00)
+	i = 0
+	for i < 12 {
+		hsRaw.Push((0x41 + i) as U8)
+		i += 1
+	}
+	hsRaw.Push(0 as U8)
+	// auth plugin name + NUL
+	let plugin = AUTH_PLUGIN_CACHING_SHA2
+	i = 0
+	for i < plugin.Len() {
+		hsRaw.Push(plugin.ByteAt(i))
+		i += 1
+	}
+	hsRaw.Push(0 as U8)
+
+	match ParseInitialHandshakeV10(hsRaw) {
+		.Ok(hs) => {
+			t.Equal(hs.protocolVersion, 10 as U8)
+			t.Equal(hs.serverVersion, "8.4.4")
+			t.Equal(hs.connectionId, 42 as U32)
+			t.Equal(hs.authPluginData.Len(), 20)
+			t.Equal(hs.authPluginName, AUTH_PLUGIN_CACHING_SHA2)
+			t.Equal(hs.capabilityFlags, caps)
+			t.Equal(hs.characterSet, 45 as U8)
+		}
+		.Err(e) => t.Fail("ParseInitialHandshakeV10 failed: " + e)
+	}
+
+	// 2. OK_Packet
+	let okRaw: List[U8] = [0x00 as U8]
+	WriteLenEncInt(okRaw, 3 as U64)
+	WriteLenEncInt(okRaw, 999 as U64)
+	WriteU16Le(okRaw, SERVER_STATUS_AUTOCOMMIT)
+	WriteU16Le(okRaw, 1 as U16)
+	let infoStr = "Rows matched: 3"
+	i = 0
+	for i < infoStr.Len() {
+		okRaw.Push(infoStr.ByteAt(i))
+		i += 1
+	}
+	match ParseOkPacket(okRaw, true) {
+		.Ok(ok) => {
+			t.Equal(ok.affectedRows, 3 as U64)
+			t.Equal(ok.lastInsertId, 999 as U64)
+			t.Equal(ok.statusFlags, SERVER_STATUS_AUTOCOMMIT)
+			t.Equal(ok.warnings, 1 as U16)
+			t.Equal(ok.info, "Rows matched: 3")
+		}
+		.Err(e) => t.Fail("ParseOkPacket failed: " + e)
+	}
+
+	// 3. ERR_Packet
+	let errRaw: List[U8] = [0xFF as U8]
+	WriteU16Le(errRaw, 1146 as U16)
+	let errTail = "#42S02Table 'testdb.missing' doesn't exist"
+	i = 0
+	for i < errTail.Len() {
+		errRaw.Push(errTail.ByteAt(i))
+		i += 1
+	}
+	match ParseErrPacket(errRaw, true) {
+		.Ok(ep) => {
+			t.Equal(ep.errorCode, 1146 as U16)
+			t.Equal(ep.sqlState, "42S02")
+			t.Equal(ep.message, "Table 'testdb.missing' doesn't exist")
+			let me = MysqlError.FromErrPacket(ep)
+			t.Assert(me.IsServerError(), "expected server error")
+			t.Equal(me.ToString(), "ERROR 1146 (42S02): Table 'testdb.missing' doesn't exist")
+		}
+		.Err(e) => t.Fail("ParseErrPacket failed: " + e)
+	}
+
+	// 4. EOF_Packet
+	let eofRaw: List[U8] = [0xFE as U8]
+	WriteU16Le(eofRaw, 2 as U16)
+	WriteU16Le(eofRaw, SERVER_STATUS_IN_TRANS | SERVER_STATUS_AUTOCOMMIT)
+	match ParseEofPacket(eofRaw) {
+		.Ok(eof) => {
+			t.Equal(eof.warnings, 2 as U16)
+			t.Equal(eof.statusFlags, SERVER_STATUS_IN_TRANS | SERVER_STATUS_AUTOCOMMIT)
+		}
+		.Err(e) => t.Fail("ParseEofPacket failed: " + e)
+	}
+
+	// 5. AuthSwitchRequest & AuthMoreData
+	let swRaw: List[U8] = [0xFE as U8]
+	let swName = AUTH_PLUGIN_NATIVE
+	i = 0
+	for i < swName.Len() {
+		swRaw.Push(swName.ByteAt(i))
+		i += 1
+	}
+	swRaw.Push(0 as U8)
+	let swSalt = MakeByteRange(0x21, 20)
+	i = 0
+	for i < swSalt.Len() {
+		swRaw.Push(swSalt[i])
+		i += 1
+	}
+	swRaw.Push(0 as U8)
+	match ParseAuthSwitchRequest(swRaw) {
+		.Ok(sw) => {
+			t.Equal(sw.pluginName, AUTH_PLUGIN_NATIVE)
+			t.Equal(HexEncodeBytes(sw.authPluginData), HexEncodeBytes(swSalt))
+		}
+		.Err(e) => t.Fail("ParseAuthSwitchRequest failed: " + e)
+	}
+
+	let moreRaw: List[U8] = [0x01 as U8, CACHING_SHA2_PERFORM_FULL_AUTH]
+	match ParseAuthMoreData(moreRaw) {
+		.Ok(m) => {
+			t.Equal(m.data.Len(), 1)
+			t.Equal(m.data[0], CACHING_SHA2_PERFORM_FULL_AUTH)
+		}
+		.Err(e) => t.Fail("ParseAuthMoreData failed: " + e)
+	}
+
+	// 6. ColumnDefinition41 & StmtPrepareOk
+	let colRaw = BuildMockColDef("price", MYSQL_TYPE_DOUBLE, 63 as U16, COL_FLAG_NOT_NULL)
+	match ParseColumnDefinition41(colRaw) {
+		.Ok(col) => {
+			t.Equal(col.catalog, "def")
+			t.Equal(col.schema, "testdb")
+			t.Equal(col.table, "items")
+			t.Equal(col.name, "price")
+			t.Equal(col.columnType, MYSQL_TYPE_DOUBLE)
+			t.Equal(col.flags, COL_FLAG_NOT_NULL)
+		}
+		.Err(e) => t.Fail("ParseColumnDefinition41 failed: " + e)
+	}
+
+	let prepRaw: List[U8] = [0x00 as U8]
+	WriteU32Le(prepRaw, 7 as U32)
+	WriteU16Le(prepRaw, 3 as U16)
+	WriteU16Le(prepRaw, 2 as U16)
+	prepRaw.Push(0 as U8)
+	WriteU16Le(prepRaw, 0 as U16)
+	match ParseStmtPrepareOk(prepRaw) {
+		.Ok(po) => {
+			t.Equal(po.statementId, 7 as U32)
+			t.Equal(po.numColumns, 3 as U16)
+			t.Equal(po.numParams, 2 as U16)
+		}
+		.Err(e) => t.Fail("ParseStmtPrepareOk failed: " + e)
+	}
+}
+
+@Test
+fun TestTextAndBinaryRowDecodingAndTypedGetters(t: ^testing.Test) {
+	// Build 8 columns so binary null-bitmap spans 2 bytes ((8 + 7 + 2) / 8 = 2)!
+	let col0 = match ParseColumnDefinition41(BuildMockColDef("id", MYSQL_TYPE_LONGLONG, 63 as U16, 0 as U16)) {
+		.Ok(c) => c
+		.Err(_) => {
+			t.Fail("col0 parse failed")
+			return
+		}
+	}
+	let col1 = match ParseColumnDefinition41(BuildMockColDef("big_u", MYSQL_TYPE_LONGLONG, 63 as U16, COL_FLAG_UNSIGNED)) {
+		.Ok(c) => c
+		.Err(_) => {
+			t.Fail("col1 parse failed")
+			return
+		}
+	}
+	let col2 = match ParseColumnDefinition41(BuildMockColDef("score", MYSQL_TYPE_DOUBLE, 63 as U16, 0 as U16)) {
+		.Ok(c) => c
+		.Err(_) => {
+			t.Fail("col2 parse failed")
+			return
+		}
+	}
+	let col3 = match ParseColumnDefinition41(BuildMockColDef("title", MYSQL_TYPE_VAR_STRING, 45 as U16, 0 as U16)) {
+		.Ok(c) => c
+		.Err(_) => {
+			t.Fail("col3 parse failed")
+			return
+		}
+	}
+	let col4 = match ParseColumnDefinition41(BuildMockColDef("raw_bin", MYSQL_TYPE_BLOB, 63 as U16, COL_FLAG_BINARY)) {
+		.Ok(c) => c
+		.Err(_) => {
+			t.Fail("col4 parse failed")
+			return
+		}
+	}
+	let col5 = match ParseColumnDefinition41(BuildMockColDef("flag", MYSQL_TYPE_TINY, 63 as U16, 0 as U16)) {
+		.Ok(c) => c
+		.Err(_) => {
+			t.Fail("col5 parse failed")
+			return
+		}
+	}
+	let col6 = match ParseColumnDefinition41(BuildMockColDef("note", MYSQL_TYPE_VAR_STRING, 45 as U16, 0 as U16)) {
+		.Ok(c) => c
+		.Err(_) => {
+			t.Fail("col6 parse failed")
+			return
+		}
+	}
+	let col7 = match ParseColumnDefinition41(BuildMockColDef("created_at", MYSQL_TYPE_DATETIME, 63 as U16, 0 as U16)) {
+		.Ok(c) => c
+		.Err(_) => {
+			t.Fail("col7 parse failed")
+			return
+		}
+	}
+	let cols: List[ColumnDefinition41] = [col0, col1, col2, col3, col4, col5, col6, col7]
+
+	// 1. Text protocol row
+	let textPayload: List[U8] = []
+	WriteLenEncString(textPayload, "-42")
+	WriteLenEncString(textPayload, "18446744073709551615")
+	WriteLenEncString(textPayload, "3.25")
+	WriteLenEncString(textPayload, "hello 世界")
+	let binData: List[U8] = [0x00 as U8, 0xFE as U8, 0xFF as U8]
+	WriteLenEncBytes(textPayload, binData)
+	WriteLenEncString(textPayload, "1")
+	textPayload.Push(0xFB as U8) // NULL
+	WriteLenEncString(textPayload, "2026-04-17 12:34:56")
+
+	match DecodeTextRow(textPayload, cols) {
+		.Ok(vals) => {
+			let row = MysqlRow{ columns: cols; values: vals }
+			t.Equal(row.Len(), 8)
+			match row.GetI64ByName("id") {
+				.Ok(v) => t.Equal(v, -42)
+				.Err(e) => t.Fail(e)
+			}
+			match row.GetU64ByName("big_u") {
+				.Ok(v) => t.Equal(v, 18446744073709551615 as U64)
+				.Err(e) => t.Fail(e)
+			}
+			match row.GetF64ByName("score") {
+				.Ok(v) => t.Assert(v > 3.24 && v < 3.26, "expected 3.25")
+				.Err(e) => t.Fail(e)
+			}
+			match row.GetStringByName("title") {
+				.Ok(v) => t.Equal(v, "hello 世界")
+				.Err(e) => t.Fail(e)
+			}
+			match row.GetBytesByName("raw_bin") {
+				.Ok(bs) => t.Equal(HexEncodeBytes(bs), "00feff")
+				.Err(e) => t.Fail(e)
+			}
+			match row.GetBoolByName("flag") {
+				.Ok(b) => t.Assert(b, "expected true")
+				.Err(e) => t.Fail(e)
+			}
+			t.Assert(row.IsNull(6), "expected col 6 NULL")
+			t.Assert(row.IsNullByName("note"), "expected note NULL")
+			match row.GetStringByName("created_at") {
+				.Ok(v) => t.Equal(v, "2026-04-17 12:34:56")
+				.Err(e) => t.Fail(e)
+			}
+		}
+		.Err(e) => t.Fail("DecodeTextRow failed: " + e)
+	}
+
+	// 2. Binary protocol row (col 6 NULL -> bitPos = 6 + 2 = 8 -> byte 1, bit 0!)
+	let binPayload: List[U8] = [0x00 as U8, 0x00 as U8, 0x01 as U8] // header + 2-byte null bitmap
+	let i64Min: I64 = 0x8000000000000000 as U64 as I64
+	WriteU64Le(binPayload, i64Min as U64)
+	WriteU64Le(binPayload, 18446744073709551615 as U64)
+	WriteU64Le(binPayload, F64ToBits(-2.75))
+	WriteLenEncString(binPayload, "bin-text")
+	WriteLenEncBytes(binPayload, binData)
+	binPayload.Push(0xFB as U8) // signed TINYINT = -5
+	// col6 is NULL -> omitted
+	// col7 DATETIME (11 bytes with microseconds)
+	binPayload.Push(11 as U8)
+	WriteU16Le(binPayload, 2026 as U16)
+	binPayload.Push(4 as U8)
+	binPayload.Push(17 as U8)
+	binPayload.Push(12 as U8)
+	binPayload.Push(34 as U8)
+	binPayload.Push(56 as U8)
+	WriteU32Le(binPayload, 789 as U32)
+
+	match DecodeBinaryRow(binPayload, cols) {
+		.Ok(vals) => {
+			let row = MysqlRow{ columns: cols; values: vals }
+			match row.GetI64(0) {
+				.Ok(v) => t.Equal(v, i64Min)
+				.Err(e) => t.Fail(e)
+			}
+			match row.GetU64(1) {
+				.Ok(v) => t.Equal(v, 18446744073709551615 as U64)
+				.Err(e) => t.Fail(e)
+			}
+			match row.GetF64(2) {
+				.Ok(v) => t.Assert(v < -2.74 && v > -2.76, "expected -2.75")
+				.Err(e) => t.Fail(e)
+			}
+			match row.GetString(3) {
+				.Ok(v) => t.Equal(v, "bin-text")
+				.Err(e) => t.Fail(e)
+			}
+			match row.GetBytes(4) {
+				.Ok(bs) => t.Equal(HexEncodeBytes(bs), "00feff")
+				.Err(e) => t.Fail(e)
+			}
+			match row.GetI64(5) {
+				.Ok(v) => t.Equal(v, -5)
+				.Err(e) => t.Fail(e)
+			}
+			t.Assert(row.IsNull(6), "expected col 6 NULL in binary row")
+			match row.GetString(7) {
+				.Ok(v) => t.Equal(v, "2026-04-17 12:34:56.000789")
+				.Err(e) => t.Fail(e)
+			}
+		}
+		.Err(e) => t.Fail("DecodeBinaryRow failed: " + e)
+	}
+
+	// 3. EncodeComStmtExecute parameter encoding check
+	let params: List[MysqlValue] = [MysqlValue.Int(100), MysqlValue.Null, MysqlValue.Text("hi"), MysqlValue.Bool(true)]
+	let execPkt = EncodeComStmtExecute(9 as U32, params)
+	t.Equal(execPkt[0], COM_STMT_EXECUTE)
+	t.Equal(execPkt[1], 9 as U8) // stmtId LE
+	t.Equal(execPkt[5], 0 as U8) // flags
+	t.Equal(execPkt[6], 1 as U8) // iteration_count = 1
+	t.Equal(execPkt[10], 0x02 as U8) // null bitmap: param index 1 is NULL -> bit 1 = 0x02
+	t.Equal(execPkt[11], 0x01 as U8) // new_params_bind_flag = 1
+}
+
+@Test
+fun TestParseDsn(t: ^testing.Test) {
+	match ParseDsn("mysql://alice:p%40ss%3A123@db.example.com:3307/appdb?charset=utf8mb4&timeout=5000") {
+		.Ok(cfg) => {
+			t.Equal(cfg.user, "alice")
+			t.Equal(cfg.password, "p@ss:123")
+			t.Equal(cfg.host, "db.example.com")
+			t.Equal(cfg.port, 3307)
+			t.Equal(cfg.database, "appdb")
+			t.Equal(cfg.charset, 45 as U8)
+			t.Equal(cfg.timeoutMs, 5000)
+		}
+		.Err(e) => t.Fail("ParseDsn full URI failed: " + e)
+	}
+
+	// Password containing raw '@'
+	match ParseDsn("mysql://root:my@pass@127.0.0.1/testdb") {
+		.Ok(cfg) => {
+			t.Equal(cfg.user, "root")
+			t.Equal(cfg.password, "my@pass")
+			t.Equal(cfg.host, "127.0.0.1")
+			t.Equal(cfg.port, 3306)
+			t.Equal(cfg.database, "testdb")
+		}
+		.Err(e) => t.Fail("ParseDsn with @ in password failed: " + e)
+	}
+
+	// Minimal DSN & IPv6 host
+	match ParseDsn("mysql://[::1]:3308") {
+		.Ok(cfg) => {
+			t.Equal(cfg.host, "::1")
+			t.Equal(cfg.port, 3308)
+			t.Equal(cfg.database, "")
+		}
+		.Err(e) => t.Fail("ParseDsn IPv6 failed: " + e)
+	}
+
+	// Reject malformed DSNs
+	if let .Ok(_) = ParseDsn("postgres://localhost/db") {
+		t.Fail("expected wrong scheme error")
+	}
+	if let .Ok(_) = ParseDsn("mysql://root@127.0.0.1:99999/db") {
+		t.Fail("expected port out of range error")
+	}
+	if let .Ok(_) = ParseDsn("mysql://root@127.0.0.1/db?charset=bogus") {
+		t.Fail("expected unsupported charset error")
+	}
+}
+
+fun MockReadOnePacket(stream: net.TcpStream) -> List[U8] ! String {
+	let buf: List[U8] = []
+	for buf.Len() < 4 {
+		let chunk = try stream.Recv(4096)
+		if chunk.Len() == 0 { return .Err("mock: EOF reading header") }
+		var i: I64 = 0
+		for i < chunk.Len() {
+			buf.Push(chunk.ByteAt(i))
+			i += 1
+		}
+	}
+	let need = 4 + buf[0] as I64 + (buf[1] as I64 << 8) + (buf[2] as I64 << 16)
+	for buf.Len() < need {
+		let chunk = try stream.Recv(4096)
+		if chunk.Len() == 0 { return .Err("mock: EOF reading payload") }
+		var i: I64 = 0
+		for i < chunk.Len() {
+			buf.Push(chunk.ByteAt(i))
+			i += 1
+		}
+	}
+	.Ok(SliceBytes(buf, 4, need))
+}
+
+fun MockSendPacket(stream: net.TcpStream, payload: List[U8], seq: U8) {
+	let framed = EncodePacket(payload, seq)
+	_ = stream.Send(BytesToString(framed))
+}
+
+@Test
+fun TestLoopbackMockServerHandshakeAndQuery(t: ^testing.Test) {
+	let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("TcpListener.Listen failed: " + e)
+			return
+		}
+	}
+	let port = listener.Port()
+
+	let doneCh = Channel[String].New(1)
+	_ = spawn {
+		var srv = match listener.Accept() {
+			.Ok(s) => s
+			.Err(e) => {
+				_ = doneCh <- "accept failed: " + e
+				return
+			}
+		}
+		srv.SetReadTimeoutMs(5000)
+
+		// 1. Send InitialHandshakeV10 advertising caching_sha2_password
+		let hs: List[U8] = [10 as U8]
+		let ver = "8.4.0-mock"
+		var i: I64 = 0
+		for i < ver.Len() {
+			hs.Push(ver.ByteAt(i))
+			i += 1
+		}
+		hs.Push(0 as U8)
+		WriteU32Le(hs, 101 as U32)
+		let salt1 = MakeByteRange(0x31, 8)
+		i = 0
+		for i < 8 {
+			hs.Push(salt1[i])
+			i += 1
+		}
+		hs.Push(0 as U8)
+		let srvCaps = CLIENT_LONG_PASSWORD | CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH | CLIENT_CONNECT_WITH_DB | CLIENT_DEPRECATE_EOF | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA
+		WriteU16Le(hs, (srvCaps & 0xFFFF as U32) as U16)
+		hs.Push(45 as U8)
+		WriteU16Le(hs, SERVER_STATUS_AUTOCOMMIT)
+		WriteU16Le(hs, (srvCaps >> 16 as U32 & 0xFFFF as U32) as U16)
+		hs.Push(21 as U8)
+		i = 0
+		for i < 10 {
+			hs.Push(0 as U8)
+			i += 1
+		}
+		let salt2 = MakeByteRange(0x41, 12)
+		i = 0
+		for i < 12 {
+			hs.Push(salt2[i])
+			i += 1
+		}
+		hs.Push(0 as U8)
+		let pName = AUTH_PLUGIN_CACHING_SHA2
+		i = 0
+		for i < pName.Len() {
+			hs.Push(pName.ByteAt(i))
+			i += 1
+		}
+		hs.Push(0 as U8)
+		MockSendPacket(srv, hs, 0 as U8)
+
+		// 2. Read HandshakeResponse41
+		match MockReadOnePacket(srv) {
+			.Ok(_) => {}
+			.Err(e) => {
+				srv.Close()
+				_ = doneCh <- e
+				return
+			}
+		}
+
+		// 3. Issue AuthSwitchRequest -> mysql_native_password with fresh nonce
+		let switchNonce = MakeByteRange(0x50, 20)
+		let swPkt: List[U8] = [0xFE as U8]
+		let nativeName = AUTH_PLUGIN_NATIVE
+		i = 0
+		for i < nativeName.Len() {
+			swPkt.Push(nativeName.ByteAt(i))
+			i += 1
+		}
+		swPkt.Push(0 as U8)
+		i = 0
+		for i < switchNonce.Len() {
+			swPkt.Push(switchNonce[i])
+			i += 1
+		}
+		swPkt.Push(0 as U8)
+		MockSendPacket(srv, swPkt, 2 as U8)
+
+		// 4. Verify client's mysql_native_password scramble
+		let expectedScramble = ScrambleNativePassword("mockpass", switchNonce)
+		match MockReadOnePacket(srv) {
+			.Ok(clientAuth) => {
+				if HexEncodeBytes(clientAuth) != HexEncodeBytes(expectedScramble) {
+					srv.Close()
+					_ = doneCh <- "auth scramble mismatch"
+					return
+				}
+			}
+			.Err(e) => {
+				srv.Close()
+				_ = doneCh <- e
+				return
+			}
+		}
+
+		// Send OK_Packet (authenticated!)
+		let authOk: List[U8] = [0x00 as U8, 0 as U8, 0 as U8, 2 as U8, 0 as U8, 0 as U8, 0 as U8]
+		MockSendPacket(srv, authOk, 4 as U8)
+
+		// 5. Command loop: Ping, Text Query, Prepared Statement, Quit
+		for {
+			let cmdPkt = match MockReadOnePacket(srv) {
+				.Ok(p) => p
+				.Err(_) => break
+			}
+			if cmdPkt.Len() == 0 { break }
+			let cmd = cmdPkt[0]
+			if cmd == COM_QUIT { break }
+			if cmd == COM_PING {
+				MockSendPacket(srv, authOk, 1 as U8)
+			} else if cmd == COM_QUERY {
+				// Return 2 columns (id BIGINT, name VARCHAR) and 1 text row
+				let colCountPkt: List[U8] = [2 as U8]
+				MockSendPacket(srv, colCountPkt, 1 as U8)
+				MockSendPacket(srv, BuildMockColDef("id", MYSQL_TYPE_LONGLONG, 63 as U16, 0 as U16), 2 as U8)
+				MockSendPacket(srv, BuildMockColDef("name", MYSQL_TYPE_VAR_STRING, 45 as U16, 0 as U16), 3 as U8)
+				let rowPkt: List[U8] = []
+				WriteLenEncString(rowPkt, "777")
+				WriteLenEncString(rowPkt, "lin-lang")
+				MockSendPacket(srv, rowPkt, 4 as U8)
+				let endOk: List[U8] = [0xFE as U8, 0 as U8, 0 as U8, 2 as U8, 0 as U8, 0 as U8, 0 as U8]
+				MockSendPacket(srv, endOk, 5 as U8)
+			} else if cmd == COM_STMT_PREPARE {
+				// 1 param, 2 result columns, stmt_id = 1
+				let prepOk: List[U8] = [0x00 as U8]
+				WriteU32Le(prepOk, 1 as U32)
+				WriteU16Le(prepOk, 2 as U16)
+				WriteU16Le(prepOk, 1 as U16)
+				prepOk.Push(0 as U8)
+				WriteU16Le(prepOk, 0 as U16)
+				MockSendPacket(srv, prepOk, 1 as U8)
+				MockSendPacket(srv, BuildMockColDef("?", MYSQL_TYPE_VAR_STRING, 45 as U16, 0 as U16), 2 as U8)
+				MockSendPacket(srv, BuildMockColDef("id", MYSQL_TYPE_LONGLONG, 63 as U16, 0 as U16), 3 as U8)
+				MockSendPacket(srv, BuildMockColDef("tag", MYSQL_TYPE_VAR_STRING, 45 as U16, 0 as U16), 4 as U8)
+			} else if cmd == COM_STMT_EXECUTE {
+				let colCountPkt: List[U8] = [2 as U8]
+				MockSendPacket(srv, colCountPkt, 1 as U8)
+				MockSendPacket(srv, BuildMockColDef("id", MYSQL_TYPE_LONGLONG, 63 as U16, 0 as U16), 2 as U8)
+				MockSendPacket(srv, BuildMockColDef("tag", MYSQL_TYPE_VAR_STRING, 45 as U16, 0 as U16), 3 as U8)
+				let binRow: List[U8] = [0x00 as U8, 0x00 as U8] // header + 1-byte null bitmap (no nulls)
+				WriteU64Le(binRow, 888 as U64)
+				WriteLenEncString(binRow, "binary-ok")
+				MockSendPacket(srv, binRow, 4 as U8)
+				let endOk: List[U8] = [0xFE as U8, 0 as U8, 0 as U8, 2 as U8, 0 as U8, 0 as U8, 0 as U8]
+				MockSendPacket(srv, endOk, 5 as U8)
+			} else if cmd == COM_STMT_CLOSE {
+				// No response per MySQL protocol
+			}
+		}
+		srv.Close()
+		_ = doneCh <- "ok"
+	}
+
+	let cfg = MysqlConfig.New("127.0.0.1", port, "tester", "mockpass", "testdb")
+	var conn = match MysqlConn.Connect(cfg) {
+		.Ok(c) => c
+		.Err(err) => {
+			t.Fail("mock Connect failed: " + err.ToString())
+			return
+		}
+	}
+	t.Equal(conn.ServerVersion(), "8.4.0-mock")
+	t.Equal(conn.ConnectionId(), 101 as U32)
+
+	if let .Err(err) = conn.Ping() {
+		t.Fail("mock Ping failed: " + err.ToString())
+	}
+
+	match conn.Query("SELECT id, name FROM items") {
+		.Ok(qr) => {
+			t.Equal(qr.columns.Len(), 2)
+			t.Equal(qr.rows.Len(), 1)
+			match qr.rows[0].GetI64ByName("id") {
+				.Ok(v) => t.Equal(v, 777)
+				.Err(e) => t.Fail(e)
+			}
+			match qr.rows[0].GetStringByName("name") {
+				.Ok(s) => t.Equal(s, "lin-lang")
+				.Err(e) => t.Fail(e)
+			}
+		}
+		.Err(err) => t.Fail("mock Query failed: " + err.ToString())
+	}
+
+	match conn.QueryParams("SELECT id, tag FROM items WHERE tag = ?", [MysqlValue.Text("binary-ok")]) {
+		.Ok(qr) => {
+			t.Equal(qr.rows.Len(), 1)
+			match qr.rows[0].GetI64ByName("id") {
+				.Ok(v) => t.Equal(v, 888)
+				.Err(e) => t.Fail(e)
+			}
+			match qr.rows[0].GetStringByName("tag") {
+				.Ok(s) => t.Equal(s, "binary-ok")
+				.Err(e) => t.Fail(e)
+			}
+		}
+		.Err(err) => t.Fail("mock QueryParams failed: " + err.ToString())
+	}
+
+	conn.Close()
+	t.Assert(conn.IsClosed(), "expected closed conn")
+	let srvResult = <-doneCh ?? ""
+	t.Equal(srvResult, "ok")
+	var l = listener
+	l.Close()
+}
+
+@Test
+fun TestLiveMysqlDockerIntegration(t: ^testing.Test) {
+	let dsn = match os.LookupEnv("LIN_MYSQL_TEST_URL") {
+		.Some(v) => v
+		.None => return
+	}
+	if dsn.Len() == 0 { return }
+
+	// 1. First connection: exercises caching_sha2_password RSA-OAEP full-auth on cold server cache
+	var conn1 = match MysqlConn.ConnectDsn(dsn) {
+		.Ok(c) => c
+		.Err(err) => {
+			t.Fail("live ConnectDsn #1 failed: " + err.ToString())
+			return
+		}
+	}
+	t.Assert(conn1.ServerVersion().Len() > 0, "expected non-empty MySQL server version")
+	if let .Err(err) = conn1.Ping() {
+		t.Fail("live Ping #1 failed: " + err.ToString())
+	}
+
+	// 2. Second connection: exercises caching_sha2_password fast-auth (0x03) once server cache is warm
+	var conn2 = match MysqlConn.ConnectDsn(dsn) {
+		.Ok(c) => c
+		.Err(err) => {
+			t.Fail("live ConnectDsn #2 (fast-auth) failed: " + err.ToString())
+			conn1.Close()
+			return
+		}
+	}
+	if let .Err(err) = conn2.Ping() {
+		t.Fail("live Ping #2 failed: " + err.ToString())
+	}
+	conn2.Close()
+
+	// 3. DDL: create fresh test table
+	_ = conn1.Exec("DROP TABLE IF EXISTS lin_mysql_it_items")
+	let ddl = "CREATE TABLE lin_mysql_it_items (" + "id BIGINT AUTO_INCREMENT PRIMARY KEY, " + "code VARCHAR(64) NOT NULL UNIQUE, " + "qty BIGINT NOT NULL, " + "uval BIGINT UNSIGNED NULL, " + "price DOUBLE NULL, " + "active TINYINT(1) NOT NULL, " + "raw_data VARBINARY(64) NULL, " + "note VARCHAR(128) NULL" + ")"
+	if let .Err(err) = conn1.Exec(ddl) {
+		t.Fail("CREATE TABLE failed: " + err.ToString())
+		conn1.Close()
+		return
+	}
+
+	// 4. Text protocol INSERT / SELECT / UPDATE / DELETE + affectedRows / lastInsertId
+	match conn1.Exec("INSERT INTO lin_mysql_it_items (code, qty, uval, price, active, raw_data, note) VALUES ('text-1', -12345, 18446744073709551610, 19.75, 1, X'00FEFF41', 'hello world')") {
+		.Ok(res) => {
+			t.Equal(res.affectedRows, 1 as U64)
+			t.Assert(res.lastInsertId >= 1 as U64, "expected positive lastInsertId")
+		}
+		.Err(err) => t.Fail("text INSERT failed: " + err.ToString())
+	}
+
+	match conn1.Query("SELECT id, code, qty, uval, price, active, raw_data, note FROM lin_mysql_it_items WHERE code = 'text-1'") {
+		.Ok(qr) => {
+			t.Equal(qr.rows.Len(), 1)
+			let row = qr.rows[0]
+			match row.GetStringByName("code") {
+				.Ok(s) => t.Equal(s, "text-1")
+				.Err(e) => t.Fail(e)
+			}
+			match row.GetI64ByName("qty") {
+				.Ok(v) => t.Equal(v, -12345)
+				.Err(e) => t.Fail(e)
+			}
+			match row.GetU64ByName("uval") {
+				.Ok(v) => t.Equal(v, 18446744073709551610 as U64)
+				.Err(e) => t.Fail(e)
+			}
+			match row.GetF64ByName("price") {
+				.Ok(v) => t.Assert(v > 19.74 && v < 19.76, "expected 19.75")
+				.Err(e) => t.Fail(e)
+			}
+			match row.GetBoolByName("active") {
+				.Ok(b) => t.Assert(b, "expected active=true")
+				.Err(e) => t.Fail(e)
+			}
+			match row.GetBytesByName("raw_data") {
+				.Ok(bs) => t.Equal(HexEncodeBytes(bs), "00feff41")
+				.Err(e) => t.Fail(e)
+			}
+		}
+		.Err(err) => t.Fail("text SELECT failed: " + err.ToString())
+	}
+
+	match conn1.Exec("UPDATE lin_mysql_it_items SET qty = 999 WHERE code = 'text-1'") {
+		.Ok(res) => t.Equal(res.affectedRows, 1 as U64)
+		.Err(err) => t.Fail("text UPDATE failed: " + err.ToString())
+	}
+
+	// 5. Binary prepared statements (Prepare / ExecuteStmt / QueryStmt / CloseStmt & ExecParams / QueryParams)
+	let blobVal: List[U8] = [0x00 as U8, 0x01 as U8, 0x7F as U8, 0x80 as U8, 0xFE as U8, 0xFF as U8]
+	let insParams: List[MysqlValue] = [MysqlValue.Text("bin-1"), MysqlValue.Int(-9876543210), MysqlValue.Uint(9999999999999999999 as U64), MysqlValue.Float(-42.125), MysqlValue.Bool(false), MysqlValue.Bytes(blobVal), MysqlValue.Null]
+	match conn1.ExecParams("INSERT INTO lin_mysql_it_items (code, qty, uval, price, active, raw_data, note) VALUES (?, ?, ?, ?, ?, ?, ?)", insParams) {
+		.Ok(res) => {
+			t.Equal(res.affectedRows, 1 as U64)
+			t.Assert(res.lastInsertId >= 2 as U64, "expected lastInsertId >= 2")
+		}
+		.Err(err) => t.Fail("binary ExecParams INSERT failed: " + err.ToString())
+	}
+
+	let qParams: List[MysqlValue] = [MysqlValue.Text("bin-1")]
+	match conn1.QueryParams("SELECT id, code, qty, uval, price, active, raw_data, note FROM lin_mysql_it_items WHERE code = ?", qParams) {
+		.Ok(qr) => {
+			t.Equal(qr.rows.Len(), 1)
+			let row = qr.rows[0]
+			match row.GetStringByName("code") {
+				.Ok(s) => t.Equal(s, "bin-1")
+				.Err(e) => t.Fail(e)
+			}
+			match row.GetI64ByName("qty") {
+				.Ok(v) => t.Equal(v, -9876543210)
+				.Err(e) => t.Fail(e)
+			}
+			match row.GetU64ByName("uval") {
+				.Ok(v) => t.Equal(v, 9999999999999999999 as U64)
+				.Err(e) => t.Fail(e)
+			}
+			match row.GetF64ByName("price") {
+				.Ok(v) => t.Assert(v < -42.124 && v > -42.126, "expected -42.125")
+				.Err(e) => t.Fail(e)
+			}
+			match row.GetBoolByName("active") {
+				.Ok(b) => t.Assert(!b, "expected active=false")
+				.Err(e) => t.Fail(e)
+			}
+			match row.GetBytesByName("raw_data") {
+				.Ok(bs) => t.Equal(HexEncodeBytes(bs), "00017f80feff")
+				.Err(e) => t.Fail(e)
+			}
+			t.Assert(row.IsNullByName("note"), "expected NULL note")
+		}
+		.Err(err) => t.Fail("binary QueryParams SELECT failed: " + err.ToString())
+	}
+
+	// 5b. Reusable PreparedStmt handle + temporal types in binary protocol
+	match conn1.Prepare("SELECT CAST(? AS DATE) AS d, CAST(? AS DATETIME(6)) AS dt, CAST(? AS FLOAT) AS flt") {
+		.Ok(stmt) => {
+			let tp: List[MysqlValue] = [MysqlValue.Text("2026-04-17"), MysqlValue.Text("2026-04-17 08:09:10.123456"), MysqlValue.Float(1.5)]
+			match conn1.QueryStmt(stmt, tp) {
+				.Ok(qr) => {
+					t.Equal(qr.rows.Len(), 1)
+					match qr.rows[0].GetStringByName("d") {
+						.Ok(s) => t.Equal(s, "2026-04-17")
+						.Err(e) => t.Fail(e)
+					}
+					match qr.rows[0].GetStringByName("dt") {
+						.Ok(s) => t.Equal(s, "2026-04-17 08:09:10.123456")
+						.Err(e) => t.Fail(e)
+					}
+					match qr.rows[0].GetF64ByName("flt") {
+						.Ok(f) => t.Assert(f > 1.49 && f < 1.51, "expected 1.5")
+						.Err(e) => t.Fail(e)
+					}
+				}
+				.Err(err) => t.Fail("QueryStmt temporal failed: " + err.ToString())
+			}
+			if let .Err(err) = conn1.CloseStmt(stmt) {
+				t.Fail("CloseStmt failed: " + err.ToString())
+			}
+		}
+		.Err(err) => t.Fail("Prepare temporal failed: " + err.ToString())
+	}
+
+	// 5c. Wrong password auth error check (ER_ACCESS_DENIED_ERROR = 1045 / 28000)
+	match ParseDsn(dsn) {
+		.Ok(baseCfg) => {
+			var badCfg = baseCfg
+			badCfg.password = "definitely_wrong_password_12345"
+			match MysqlConn.Connect(badCfg) {
+				.Ok(c) => {
+					var badConn = c
+					badConn.Close()
+					t.Fail("expected authentication error with wrong password")
+				}
+				.Err(err) => {
+					t.Assert(err.IsServerError(), "expected server auth error")
+					t.Equal(err.code, 1045 as U16)
+					t.Equal(err.sqlState, "28000")
+				}
+			}
+		}
+		.Err(e) => t.Fail(e)
+	}
+
+	// 6. Transactions: ROLLBACK vs COMMIT
+	if let .Err(err) = conn1.Begin() {
+		t.Fail("Begin #1 failed: " + err.ToString())
+	}
+	if let .Err(err) = conn1.Exec("INSERT INTO lin_mysql_it_items (code, qty, active) VALUES ('tx-rollback', 1, 1)") {
+		t.Fail("tx-rollback INSERT failed: " + err.ToString())
+	}
+	if let .Err(err) = conn1.Rollback() {
+		t.Fail("Rollback failed: " + err.ToString())
+	}
+
+	match conn1.Query("SELECT code FROM lin_mysql_it_items WHERE code = 'tx-rollback'") {
+		.Ok(qr) => t.Equal(qr.rows.Len(), 0)
+		.Err(err) => t.Fail("verify rollback failed: " + err.ToString())
+	}
+
+	if let .Err(err) = conn1.Begin() {
+		t.Fail("Begin #2 failed: " + err.ToString())
+	}
+	if let .Err(err) = conn1.Exec("INSERT INTO lin_mysql_it_items (code, qty, active) VALUES ('tx-commit', 2, 1)") {
+		t.Fail("tx-commit INSERT failed: " + err.ToString())
+	}
+	if let .Err(err) = conn1.Commit() {
+		t.Fail("Commit failed: " + err.ToString())
+	}
+
+	match conn1.Query("SELECT qty FROM lin_mysql_it_items WHERE code = 'tx-commit'") {
+		.Ok(qr) => {
+			t.Equal(qr.rows.Len(), 1)
+			match qr.rows[0].GetI64(0) {
+				.Ok(v) => t.Equal(v, 2)
+				.Err(e) => t.Fail(e)
+			}
+		}
+		.Err(err) => t.Fail("verify commit failed: " + err.ToString())
+	}
+
+	// 7. SQL errors: missing table (1146 / 42S02) & duplicate unique key (1062 / 23000)
+	match conn1.Query("SELECT * FROM lin_mysql_nonexistent_table_99999") {
+		.Ok(_) => t.Fail("expected ER_NO_SUCH_TABLE error")
+		.Err(err) => {
+			t.Assert(err.IsServerError(), "expected server error")
+			t.Equal(err.code, 1146 as U16)
+			t.Equal(err.sqlState, "42S02")
+		}
+	}
+
+	match conn1.Exec("INSERT INTO lin_mysql_it_items (code, qty, active) VALUES ('tx-commit', 3, 1)") {
+		.Ok(_) => t.Fail("expected ER_DUP_ENTRY error")
+		.Err(err) => {
+			t.Assert(err.IsServerError(), "expected duplicate entry server error")
+			t.Equal(err.code, 1062 as U16)
+			t.Equal(err.sqlState, "23000")
+		}
+	}
+
+	// 8. DELETE verification
+	match conn1.Exec("DELETE FROM lin_mysql_it_items WHERE code = 'text-1'") {
+		.Ok(res) => t.Equal(res.affectedRows, 1 as U64)
+		.Err(err) => t.Fail("DELETE failed: " + err.ToString())
+	}
+
+	// 9. MysqlPool verification
+	var pool = match MysqlPool.FromDsn(dsn, 2) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("MysqlPool.FromDsn failed: " + e)
+			conn1.Close()
+			return
+		}
+	}
+	match pool.QueryParams("SELECT COUNT(*) AS cnt FROM lin_mysql_it_items WHERE qty <> ?", [MysqlValue.Int(0)]) {
+		.Ok(qr) => {
+			t.Equal(qr.rows.Len(), 1)
+			match qr.rows[0].GetI64ByName("cnt") {
+				.Ok(v) => t.Equal(v, 2)
+				.Err(e) => t.Fail(e)
+			}
+		}
+		.Err(err) => t.Fail("pool.QueryParams failed: " + err.ToString())
+	}
+	t.Equal(pool.IdleCount(), 1)
+	// Reuse pooled connection
+	match pool.Query("SELECT 1 + 1 AS sum_val") {
+		.Ok(qr) => {
+			t.Equal(qr.rows.Len(), 1)
+			match qr.rows[0].GetI64(0) {
+				.Ok(v) => t.Equal(v, 2)
+				.Err(e) => t.Fail(e)
+			}
+		}
+		.Err(err) => t.Fail("pool.Query failed: " + err.ToString())
+	}
+	t.Equal(pool.IdleCount(), 1)
+	pool.Close()
+	t.Equal(pool.IdleCount(), 0)
+
+	// Cleanup
+	_ = conn1.Exec("DROP TABLE IF EXISTS lin_mysql_it_items")
+	conn1.Close()
+}
