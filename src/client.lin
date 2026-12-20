@@ -11,6 +11,10 @@
 import std.net
 import std.rand
 
+const RX_RECV_CHUNK_SIZE: I64 = 16384
+const RX_COMPACT_THRESHOLD: I64 = 4096
+const MAX_STMT_CACHE: I64 = 64
+
 fun IsIpv4Literal(host: String) -> Bool {
 	if host.Len() < 7 || host.Len() > 15 { return false }
 	var dots: I64 = 0
@@ -166,6 +170,7 @@ pub struct MysqlConn {
 	deprecateEof: Bool
 	closed: Bool
 	poolId: I64
+	stmtCache: Map[String, PreparedStmt]
 }
 
 def MysqlConn {
@@ -195,6 +200,7 @@ def MysqlConn {
 		}
 
 		let emptyBuf: List[U8] = []
+		let stmtCache: Map[String, PreparedStmt] = [:]
 		var conn = MysqlConn{
 			stream: stream
 			rxBuf: emptyBuf
@@ -208,6 +214,7 @@ def MysqlConn {
 			deprecateEof: false
 			closed: false
 			poolId: 0
+			stmtCache: stmtCache
 		}
 
 		match conn.PerformHandshake(cfg) {
@@ -396,22 +403,29 @@ def MysqlConn {
 		.Ok(.())
 	}
 
-	/// Prepares, executes with binary parameters, and closes a non-row SQL statement.
-
-	pub fun ExecParams(var self, sql: String, params: List[MysqlValue]) -> ExecResult ! MysqlError {
+	fun GetOrPrepare(var self, sql: String) -> PreparedStmt ! MysqlError {
+		if let .Some(s) = self.stmtCache.Get(sql) {
+			return .Ok(s)
+		}
 		let stmt = try self.Prepare(sql)
-		let res = self.ExecuteStmt(stmt, params)
-		_ = self.CloseStmt(stmt)
-		res
+		if self.stmtCache.Len() < MAX_STMT_CACHE {
+			self.stmtCache.Set(sql, stmt)
+		}
+		.Ok(stmt)
 	}
 
-	/// Prepares, executes with binary parameters, and closes a row-returning SQL query.
+	/// Prepares, executes with binary parameters, and caches the prepared statement for reuse.
+
+	pub fun ExecParams(var self, sql: String, params: List[MysqlValue]) -> ExecResult ! MysqlError {
+		let stmt = try self.GetOrPrepare(sql)
+		self.ExecuteStmt(stmt, params)
+	}
+
+	/// Prepares, executes with binary parameters, and caches the prepared statement for reuse.
 
 	pub fun QueryParams(var self, sql: String, params: List[MysqlValue]) -> QueryResult ! MysqlError {
-		let stmt = try self.Prepare(sql)
-		let res = self.QueryStmt(stmt, params)
-		_ = self.CloseStmt(stmt)
-		res
+		let stmt = try self.GetOrPrepare(sql)
+		self.QueryStmt(stmt, params)
 	}
 
 	/// Starts a SQL transaction (`START TRANSACTION`).
@@ -477,12 +491,12 @@ def MysqlConn {
 					let fresh: List[U8] = []
 					self.rxBuf = fresh
 					self.rxPos = 0
-				} else if self.rxPos >= 4096 {
+				} else if self.rxPos >= RX_COMPACT_THRESHOLD {
 					self.rxBuf = SliceBytes(self.rxBuf, self.rxPos, self.rxBuf.Len())
 					self.rxPos = 0
 				}
 			}
-			match self.stream.Recv(16384) {
+			match self.stream.Recv(RX_RECV_CHUNK_SIZE) {
 				.Ok(chunk) => {
 					if chunk.Len() == 0 {
 						return .Err(MysqlError.Client("mysql: unexpected EOF from server"))
@@ -496,6 +510,14 @@ def MysqlConn {
 				.Err(e) => return .Err(MysqlError.Client("mysql: tcp recv error: " + e))
 			}
 		}
+		// Fast path: exact full-buffer consumption returns the buffer without copying.
+		if self.rxPos == 0 && n == self.rxBuf.Len() {
+			let out = self.rxBuf
+			let fresh: List[U8] = []
+			self.rxBuf = fresh
+			self.rxPos = 0
+			return .Ok(out)
+		}
 		let out = SliceBytes(self.rxBuf, self.rxPos, self.rxPos + n)
 		self.rxPos += n
 		if self.rxPos == self.rxBuf.Len() {
@@ -508,6 +530,7 @@ def MysqlConn {
 
 	fun RecvPayload(var self) -> struct(List[U8], U8) ! MysqlError {
 		let full: List[U8] = []
+		var haveFirst = false
 		var lastSeq: U8 = 0 as U8
 		for {
 			let hdr = try self.ReadExact(4)
@@ -518,15 +541,26 @@ def MysqlConn {
 			}
 			lastSeq = gotSeq
 			self.nextSeq = (gotSeq as I64 + 1 & 0xFF) as U8
+			var chunk: List[U8] = []
 			if len > 0 {
-				let chunk = try self.ReadExact(len)
+				chunk = try self.ReadExact(len)
+			}
+			if len < MAX_PACKET_LEN {
+				// Single-packet fast path: avoid copying the chunk into an accumulator.
+				if !haveFirst { return .Ok(.(chunk, lastSeq)) }
 				var i: I64 = 0
 				for i < chunk.Len() {
 					full.Push(chunk[i])
 					i += 1
 				}
+				break
 			}
-			if len < MAX_PACKET_LEN { break }
+			var i: I64 = 0
+			for i < chunk.Len() {
+				full.Push(chunk[i])
+				i += 1
+			}
+			haveFirst = true
 		}
 		.Ok(.(full, lastSeq))
 	}
@@ -563,7 +597,7 @@ def MysqlConn {
 
 		let resp = HandshakeResponse41{
 			capabilityFlags: clientCaps
-			maxPacketSize: 0x01000000 as U32
+			maxPacketSize: DEFAULT_MAX_PACKET_SIZE
 			characterSet: cfg.charset
 			username: cfg.user
 			authResponse: initialAuthResp
@@ -574,7 +608,7 @@ def MysqlConn {
 		_ = try self.SendPayload(EncodeHandshakeResponse41(resp), respSeq)
 
 		var rounds: I64 = 0
-		for rounds < 8 {
+		for rounds < MAX_AUTH_ROUNDS {
 			rounds += 1
 			let replyRes = try self.RecvPayload()
 			let pkt = replyRes.0

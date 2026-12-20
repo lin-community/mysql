@@ -610,17 +610,19 @@ fun FindSubstr(haystack: String, needle: String, from: I64) -> I64 {
 /// Parses a PEM-encoded RSA public key in either X.509 SPKI (`BEGIN PUBLIC KEY`) or
 /// PKCS#1 (`BEGIN RSA PUBLIC KEY`) format.
 pub fun ParseRsaPublicKeyPem(pem: String) -> RsaPublicKey ! String {
+	let spkiBeginMarker = "-----BEGIN PUBLIC KEY-----"
+	let pkcs1BeginMarker = "-----BEGIN RSA PUBLIC KEY-----"
 	var isPkcs1 = false
-	var beginIdx = FindSubstr(pem, "-----BEGIN PUBLIC KEY-----", 0)
+	var beginIdx = FindSubstr(pem, spkiBeginMarker, 0)
 	var bodyStart: I64 = 0
 	var endMarker = "-----END PUBLIC KEY-----"
 	if beginIdx >= 0 {
-		bodyStart = beginIdx + 26
+		bodyStart = beginIdx + spkiBeginMarker.Len()
 	} else {
-		beginIdx = FindSubstr(pem, "-----BEGIN RSA PUBLIC KEY-----", 0)
+		beginIdx = FindSubstr(pem, pkcs1BeginMarker, 0)
 		if beginIdx < 0 { return .Err("mysql: rsa: missing PEM PUBLIC KEY header") }
 		isPkcs1 = true
-		bodyStart = beginIdx + 30
+		bodyStart = beginIdx + pkcs1BeginMarker.Len()
 		endMarker = "-----END RSA PUBLIC KEY-----"
 	}
 	let endIdx = FindSubstr(pem, endMarker, bodyStart)

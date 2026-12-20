@@ -1507,6 +1507,112 @@ fun TestP0PoolMaxOpenAndConcurrency(t: ^testing.Test) {
 }
 
 @Test
+fun TestStmtCacheReuseAndCaseInsensitiveColumnIndex(t: ^testing.Test) {
+	// ColumnIndex case-insensitive fallback (byte-wise, no lowercase allocation).
+	let col = match ParseColumnDefinition41(BuildMockColDef("UserName", MYSQL_TYPE_VAR_STRING, 45 as U16, 0 as U16)) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("col parse failed: " + e)
+			return
+		}
+	}
+	let cols: List[ColumnDefinition41] = [col]
+	let vals: List[MysqlValue] = [MysqlValue.Text("alice")]
+	let row = MysqlRow{ columns: cols; values: vals }
+	t.Assert(row.ColumnIndex("UserName") == .Some(0), "exact match")
+	t.Assert(row.ColumnIndex("username") == .Some(0), "case-insensitive match")
+	t.Assert(row.ColumnIndex("USERNAME") == .Some(0), "uppercase match")
+	t.Assert(row.ColumnIndex("user") == .None, "prefix must not match")
+	t.Assert(AsciiEqualFold("AbC", "aBc"), "AsciiEqualFold positive")
+	t.Assert(!AsciiEqualFold("AbC", "aBd"), "AsciiEqualFold negative")
+
+	// Statement cache: repeated QueryParams with the same SQL prepares only once.
+	let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listener failed: " + e)
+			return
+		}
+	}
+	let port = listener.Port()
+	let doneCh = Channel[String].New(1)
+	let counts = box (0 as I64)
+	_ = spawn {
+		var srv = match listener.Accept() {
+			.Ok(s) => s
+			.Err(e) => {
+				_ = doneCh <- "accept failed: " + e
+				return
+			}
+		}
+		srv.SetReadTimeoutMs(5000)
+		MockSendPacket(srv, MockBuildNativeHandshake(), 0 as U8)
+		match MockReadOnePacket(srv) {
+			.Ok(_) => {}
+			.Err(e) => {
+				srv.Close()
+				_ = doneCh <- e
+				return
+			}
+		}
+		MockSendPacket(srv, MockOkPacket(SERVER_STATUS_AUTOCOMMIT), 2 as U8)
+		for {
+			let cmdPkt = match MockReadOnePacket(srv) {
+				.Ok(p) => p
+				.Err(_) => break
+			}
+			if cmdPkt.Len() == 0 { break }
+			let cmd = cmdPkt[0]
+			if cmd == COM_QUIT { break }
+			if cmd == COM_STMT_PREPARE {
+				*counts = *counts + 1
+				let prepOk: List[U8] = [0x00 as U8]
+				WriteU32Le(prepOk, 1 as U32)
+				WriteU16Le(prepOk, 1 as U16) // 1 column
+				WriteU16Le(prepOk, 0 as U16) // 0 params
+				prepOk.Push(0 as U8)
+				WriteU16Le(prepOk, 0 as U16)
+				MockSendPacket(srv, prepOk, 1 as U8)
+				MockSendPacket(srv, BuildMockColDef("v", MYSQL_TYPE_VAR_STRING, 45 as U16, 0 as U16), 2 as U8)
+			} else if cmd == COM_STMT_EXECUTE {
+				MockSendPacket(srv, [1 as U8], 1 as U8)
+				MockSendPacket(srv, BuildMockColDef("v", MYSQL_TYPE_VAR_STRING, 45 as U16, 0 as U16), 2 as U8)
+				let binRow: List[U8] = [0x00 as U8, 0x00 as U8]
+				WriteLenEncString(binRow, "ok")
+				MockSendPacket(srv, binRow, 3 as U8)
+				MockSendPacket(srv, MockEofOkPacket(SERVER_STATUS_AUTOCOMMIT), 4 as U8)
+			}
+		}
+		srv.Close()
+		var l = listener
+		l.Close()
+		_ = doneCh <- "ok"
+	}
+
+	let cfg = MysqlConfig.New("127.0.0.1", port, "tester", "pw", "db")
+	var conn = match MysqlConn.Connect(cfg) {
+		.Ok(c) => c
+		.Err(err) => {
+			t.Fail("Connect failed: " + err.ToString())
+			return
+		}
+	}
+	let emptyParams: List[MysqlValue] = []
+	match conn.QueryParams("SELECT v", emptyParams) {
+		.Ok(qr) => t.Equal(qr.rows.Len(), 1)
+		.Err(err) => t.Fail("QueryParams #1 failed: " + err.ToString())
+	}
+	match conn.QueryParams("SELECT v", emptyParams) {
+		.Ok(qr) => t.Equal(qr.rows.Len(), 1)
+		.Err(err) => t.Fail("QueryParams #2 failed: " + err.ToString())
+	}
+	conn.Close()
+	let res = <-doneCh ?? ""
+	t.Equal(res, "ok")
+	t.Equal(*counts, 1)
+}
+
+@Test
 fun TestLiveMysqlDockerIntegration(t: ^testing.Test) {
 	let dsn = match os.LookupEnv("LIN_MYSQL_TEST_URL") {
 		.Some(v) => v

@@ -1,0 +1,103 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Bench
+fun BenchPacketEncodeDecode(b: ^testing.Bench) {
+	let payload: List[U8] = MakeByteRange(0, 4096)
+	b.SetBytes(payload.Len())
+	b.Iter(() => {
+		let framed = EncodePacket(payload, 0 as U8)
+		match DecodePacketPayload(framed, 0) {
+			.Ok(res) => b.Keep(res.0.Len())
+			.Err(_) => b.Keep(0)
+		}
+	})
+}
+
+@Bench
+fun BenchLenEncRoundTrip(b: ^testing.Bench) {
+	let buf: List[U8] = []
+	var i: I64 = 0
+	for i < 256 {
+		WriteLenEncInt(buf, (i * 1000003) as U64)
+		WriteLenEncString(buf, "lin-mysql-bench-" + FormatI64(i))
+		i += 1
+	}
+	b.SetBytes(buf.Len())
+	b.Iter(() => {
+		var pos: I64 = 0
+		var acc: U64 = 0 as U64
+		var k: I64 = 0
+		for k < 256 {
+			match ReadLenEncInt(buf, pos) {
+				.Ok(r) => {
+					acc += r.0
+					pos = r.1
+				}
+				.Err(_) => break
+			}
+			match ReadLenEncString(buf, pos) {
+				.Ok(r) => {
+					acc += r.0.Len() as U64
+					pos = r.1
+				}
+				.Err(_) => break
+			}
+			k += 1
+		}
+		b.Keep(acc)
+	})
+}
+
+@Bench
+fun BenchDecodeTextRow(b: ^testing.Bench) {
+	let cols: List[ColumnDefinition41] = [ColumnDefinition41{
+		catalog: "def"
+		schema: "db"
+		table: "t"
+		orgTable: "t"
+		name: "id"
+		orgName: "id"
+		characterSet: 63 as U16
+		columnLength: 20 as U32
+		columnType: MYSQL_TYPE_LONGLONG
+		flags: 0 as U16
+		decimals: 0 as U8
+	}, ColumnDefinition41{
+		catalog: "def"
+		schema: "db"
+		table: "t"
+		orgTable: "t"
+		name: "name"
+		orgName: "name"
+		characterSet: 45 as U16
+		columnLength: 255 as U32
+		columnType: MYSQL_TYPE_VAR_STRING
+		flags: 0 as U16
+		decimals: 0 as U8
+	}, ColumnDefinition41{
+		catalog: "def"
+		schema: "db"
+		table: "t"
+		orgTable: "t"
+		name: "price"
+		orgName: "price"
+		characterSet: 63 as U16
+		columnLength: 8 as U32
+		columnType: MYSQL_TYPE_DOUBLE
+		flags: 0 as U16
+		decimals: 0 as U8
+	}]
+	let payload: List[U8] = []
+	WriteLenEncString(payload, "123456789")
+	WriteLenEncString(payload, "alice@example.com")
+	WriteLenEncString(payload, "19.95")
+	b.SetBytes(payload.Len())
+	b.Iter(() => {
+		match DecodeTextRow(payload, cols) {
+			.Ok(vals) => b.Keep(vals.Len())
+			.Err(_) => b.Keep(0)
+		}
+	})
+}
