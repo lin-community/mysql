@@ -410,9 +410,9 @@ def MysqlConn {
 		if let .Some(s) = self.stmtCache.Get(sql) {
 			return .Ok(s)
 		}
-		let stmt = try self.Prepare(sql)
 		if self.stmtCache.Len() >= MAX_STMT_CACHE {
-			// FIFO eviction: close the oldest server-side statement before caching a new one.
+			// FIFO eviction: close the oldest server-side statement before preparing a new one.
+			// If CloseStmt fails, the new statement has not been prepared yet, so nothing leaks.
 			let oldest = self.stmtCacheOrder[0]
 			let nextOrder: List[String] = []
 			var oi: I64 = 1
@@ -426,6 +426,7 @@ def MysqlConn {
 				try self.CloseStmt(evicted)
 			}
 		}
+		let stmt = try self.Prepare(sql)
 		self.stmtCache.Set(sql, stmt)
 		self.stmtCacheOrder.Push(sql)
 		.Ok(stmt)

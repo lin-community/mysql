@@ -1849,6 +1849,221 @@ fun TestStmtCacheEvictsOldestWhenFull(t: ^testing.Test) {
 }
 
 @Test
+fun TestStmtCacheEvictionCloseStmtFailureKeepsCacheConsistent(t: ^testing.Test) {
+	// When CloseStmt fails on the FIFO eviction path, GetOrPrepare must stop before
+	// preparing the new statement and leave cache/order consistent (no 65th PREPARE sent).
+	let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listener failed: " + e)
+			return
+		}
+	}
+	let port = listener.Port()
+	let doneCh = Channel[String].New(1)
+	let prepares = box (0 as I64)
+	let closes = box (0 as I64)
+	_ = spawn {
+		var srv = match listener.Accept() {
+			.Ok(s) => s
+			.Err(e) => {
+				_ = doneCh <- "accept failed: " + e
+				return
+			}
+		}
+		srv.SetReadTimeoutMs(10000)
+		MockSendPacket(srv, MockBuildNativeHandshake(), 0 as U8)
+		match MockReadOnePacket(srv) {
+			.Ok(_) => {}
+			.Err(e) => {
+				srv.Close()
+				_ = doneCh <- e
+				return
+			}
+		}
+		MockSendPacket(srv, MockOkPacket(SERVER_STATUS_AUTOCOMMIT), 2 as U8)
+		for {
+			let cmdPkt = match MockReadOnePacket(srv) {
+				.Ok(p) => p
+				.Err(_) => break
+			}
+			if cmdPkt.Len() == 0 { break }
+			let cmd = cmdPkt[0]
+			if cmd == COM_QUIT { break }
+			if cmd == COM_STMT_PREPARE {
+				*prepares = *prepares + 1
+				let stmtId = *prepares as U32
+				let prepOk: List[U8] = [0x00 as U8]
+				WriteU32Le(prepOk, stmtId)
+				WriteU16Le(prepOk, 1 as U16)
+				WriteU16Le(prepOk, 0 as U16)
+				prepOk.Push(0 as U8)
+				WriteU16Le(prepOk, 0 as U16)
+				MockSendPacket(srv, prepOk, 1 as U8)
+				MockSendPacket(srv, BuildMockColDef("v", MYSQL_TYPE_VAR_STRING, 45 as U16, 0 as U16), 2 as U8)
+			} else if cmd == COM_STMT_EXECUTE {
+				MockSendPacket(srv, [1 as U8], 1 as U8)
+				MockSendPacket(srv, BuildMockColDef("v", MYSQL_TYPE_VAR_STRING, 45 as U16, 0 as U16), 2 as U8)
+				let binRow: List[U8] = [0x00 as U8, 0x00 as U8]
+				WriteLenEncString(binRow, "ok")
+				MockSendPacket(srv, binRow, 3 as U8)
+				MockSendPacket(srv, MockEofOkPacket(SERVER_STATUS_AUTOCOMMIT), 4 as U8)
+			} else if cmd == COM_STMT_CLOSE {
+				*closes = *closes + 1
+			}
+		}
+		srv.Close()
+		var l = listener
+		l.Close()
+		_ = doneCh <- "ok"
+	}
+
+	let cfg = MysqlConfig.New("127.0.0.1", port, "tester", "pw", "db")
+	var conn = match MysqlConn.Connect(cfg) {
+		.Ok(c) => c
+		.Err(err) => {
+			t.Fail("Connect failed: " + err.ToString())
+			return
+		}
+	}
+	let emptyParams: List[MysqlValue] = []
+	var i: I64 = 0
+	for i < 64 {
+		match conn.QueryParams("SELECT " + FormatI64(i), emptyParams) {
+			.Ok(qr) => t.Equal(qr.rows.Len(), 1)
+			.Err(err) => t.Fail("fill QueryParams failed: " + err.ToString())
+		}
+		i += 1
+	}
+	t.Equal(*prepares, 64)
+
+	// Inject a transport failure right before the next eviction so CloseStmt's send fails.
+	conn.stream.Close()
+	match conn.QueryParams("SELECT 64", emptyParams) {
+		.Ok(_) => t.Fail("expected eviction CloseStmt failure")
+		.Err(err) => {
+			t.Assert(!err.IsServerError(), "transport CloseStmt failure must be a client error")
+			t.Assert(err.message.Contains("tcp send error") || err.message.Contains("connection is closed"), "unexpected CloseStmt failure: " + err.message)
+		}
+	}
+	// No 65th prepare was sent, and the cache dropped only the evicted oldest entry.
+	t.Equal(*prepares, 64)
+	t.Equal(*closes, 0)
+	t.Equal(conn.stmtCache.Len(), 63)
+	t.Equal(conn.stmtCacheOrder.Len(), 63)
+	t.Assert(!conn.stmtCache.Has("SELECT 0"), "oldest must be evicted")
+	t.Assert(!conn.stmtCache.Has("SELECT 64"), "failed statement must not be cached")
+	t.Assert(conn.stmtCache.Has("SELECT 1"), "next-oldest entry must remain cached")
+
+	conn.Close()
+	let res = <-doneCh ?? ""
+	t.Equal(res, "ok")
+}
+
+@Test
+fun TestPoolRecoversAfterClientSidePreparedError(t: ^testing.Test) {
+	// A client-side failure in the prepared-statement flow must discard the pooled
+	// connection (not cache or leak it) so the next pool operation reconnects cleanly.
+	let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listener failed: " + e)
+			return
+		}
+	}
+	let port = listener.Port()
+	let doneCh = Channel[String].New(1)
+	_ = spawn {
+		var l = listener
+		var connIdx: I64 = 0
+		for connIdx < 2 {
+			var srv = match l.Accept() {
+				.Ok(s) => s
+				.Err(e) => {
+					_ = doneCh <- "accept failed: " + e
+					l.Close()
+					return
+				}
+			}
+			srv.SetReadTimeoutMs(5000)
+			MockSendPacket(srv, MockBuildNativeHandshake(), 0 as U8)
+			match MockReadOnePacket(srv) {
+				.Ok(_) => {}
+				.Err(e) => {
+					srv.Close()
+					_ = doneCh <- e
+					l.Close()
+					return
+				}
+			}
+			MockSendPacket(srv, MockOkPacket(SERVER_STATUS_AUTOCOMMIT), 2 as U8)
+			var serving = true
+			for serving {
+				let cmdPkt = match MockReadOnePacket(srv) {
+					.Ok(p) => p
+					.Err(_) => break
+				}
+				if cmdPkt.Len() == 0 { break }
+				let cmd = cmdPkt[0]
+				if cmd == COM_QUIT { break }
+				if cmd == COM_STMT_PREPARE {
+					if connIdx == 0 {
+						// Abort the first connection mid-prepare with a transport error.
+						serving = false
+						break
+					}
+					let prepOk: List[U8] = [0x00 as U8]
+					WriteU32Le(prepOk, 1 as U32)
+					WriteU16Le(prepOk, 1 as U16)
+					WriteU16Le(prepOk, 0 as U16)
+					prepOk.Push(0 as U8)
+					WriteU16Le(prepOk, 0 as U16)
+					MockSendPacket(srv, prepOk, 1 as U8)
+					MockSendPacket(srv, BuildMockColDef("v", MYSQL_TYPE_VAR_STRING, 45 as U16, 0 as U16), 2 as U8)
+				} else if cmd == COM_STMT_EXECUTE {
+					MockSendPacket(srv, [1 as U8], 1 as U8)
+					MockSendPacket(srv, BuildMockColDef("v", MYSQL_TYPE_VAR_STRING, 45 as U16, 0 as U16), 2 as U8)
+					let binRow: List[U8] = [0x00 as U8, 0x00 as U8]
+					WriteLenEncString(binRow, "recovered")
+					MockSendPacket(srv, binRow, 3 as U8)
+					MockSendPacket(srv, MockEofOkPacket(SERVER_STATUS_AUTOCOMMIT), 4 as U8)
+				}
+			}
+			srv.Close()
+			connIdx += 1
+		}
+		l.Close()
+		_ = doneCh <- "ok"
+	}
+
+	let cfg = MysqlConfig.New("127.0.0.1", port, "tester", "pw", "db")
+	var pool = MysqlPool.NewWithLimits(cfg, 1, 1)
+	let emptyParams: List[MysqlValue] = []
+	match pool.QueryParams("SELECT v", emptyParams) {
+		.Ok(_) => t.Fail("expected client-side error on first pooled connection")
+		.Err(err) => t.Assert(!err.IsServerError(), "expected client transport error, got: " + err.ToString())
+	}
+	t.Equal(pool.ActiveCount(), 0)
+	t.Equal(pool.IdleCount(), 0)
+
+	match pool.QueryParams("SELECT v", emptyParams) {
+		.Ok(qr) => {
+			t.Equal(qr.rows.Len(), 1)
+			match qr.rows[0].GetString(0) {
+				.Ok(s) => t.Equal(s, "recovered")
+				.Err(e) => t.Fail(e)
+			}
+		}
+		.Err(err) => t.Fail("second pooled QueryParams after failure failed: " + err.ToString())
+	}
+	t.Equal(pool.ActiveCount(), 0)
+	t.Equal(pool.IdleCount(), 1)
+	pool.Close()
+	let res = <-doneCh ?? ""
+	t.Equal(res, "ok")
+}
+
+@Test
 fun TestLiveMysqlDockerIntegration(t: ^testing.Test) {
 	let dsn = match os.LookupEnv("LIN_MYSQL_TEST_URL") {
 		.Some(v) => v

@@ -585,9 +585,16 @@ pub fun EncodeComStmtExecute(stmtId: U32, params: List[MysqlValue]) -> List[U8] 
 pub struct MysqlRow {
 	pub columns: List[ColumnDefinition41]
 	pub values: List[MysqlValue]
-	/// Cached exact-name column index (built by `MysqlRow.New` / result decoding; internal).
+	/// Internal cache of exact-name column indexes built by `MysqlRow.New` and result decoding.
+	///
+	/// Kept public for backward-compatible `MysqlRow{ columns: ...; values: ... }` literal
+	/// construction: Lin forbids cross-module literals when a struct has non-public fields.
+	/// External code should not read or populate this field; literals leave it empty and
+	/// `ColumnIndex` falls back to a linear scan over `columns`.
 	pub colIndex: Map[String, I64] = [:]
-	/// Cached ASCII-lowercased column index (first matching column per folded name; internal).
+	/// Internal cache of ASCII-lowercased column indexes (first matching column wins).
+	///
+	/// Public only for `MysqlRow` struct-literal compatibility; do not depend on its contents.
 	pub colIndexFold: Map[String, I64] = [:]
 }
 
@@ -637,9 +644,9 @@ def MysqlRow {
 	/// Looks up a column index by name (case-sensitive first, then ASCII case-insensitive).
 	///
 	/// Rows created by `MysqlRow.New` or by query decoding use a prebuilt column-name
-	/// index (O(1)); rows built via a struct literal fall back to a linear scan.
-	/// Case-insensitive matching folds ASCII bytes without allocating a lowercase copy
-	/// of each column name.
+	/// index (O(1)); rows built via a struct literal (with default/empty internal index
+	/// fields) fall back to a linear scan. Case-insensitive matching folds ASCII bytes
+	/// without allocating a lowercase copy of each column name.
 
 	pub fun ColumnIndex(self, name: String) -> ?I64 {
 		if self.colIndexFold.Len() > 0 || self.colIndex.Len() > 0 {
