@@ -273,17 +273,29 @@ pub fun ParseF64String(s: String) -> ?F64 {
 	if i >= t.Len() { return .None }
 
 	var digits: I64 = 0
+	var sigDigits: I64 = 0
 	var val: F64 = 0.0
 	var fracScale: I64 = 0
+	var extraIntExp: I64 = 0
 	var seenDot = false
 
 	for i < t.Len() {
 		let b = t.ByteAt(i)
 		if b >= b'0' && b <= b'9' {
 			digits += 1
-			val = val * 10.0 + (b - b'0') as I64 as F64
-			if seenDot {
-				fracScale += 1
+			let d = (b - b'0') as I64
+			if sigDigits == 0 && d == 0 {
+				if seenDot {
+					fracScale += 1
+				}
+			} else if sigDigits < 19 {
+				sigDigits += 1
+				val = val * 10.0 + d as F64
+				if seenDot {
+					fracScale += 1
+				}
+			} else if !seenDot {
+				extraIntExp += 1
 			}
 			i += 1
 		} else if b == b'.' && !seenDot {
@@ -322,7 +334,7 @@ pub fun ParseF64String(s: String) -> ?F64 {
 	}
 	if i != t.Len() { return .None }
 
-	let netExp = expVal - fracScale
+	let netExp = expVal + extraIntExp - fracScale
 	if netExp > 0 {
 		var rem = netExp
 		for rem > 0 {
@@ -727,24 +739,31 @@ pub fun ParseInitialHandshakeV10(payload: List[U8]) -> InitialHandshakeV10 ! Str
 		pos += 10 // reserved 10 zero bytes
 
 		if caps & CLIENT_SECURE_CONNECTION != 0 as U32 {
-			var part2Len = authDataLen - 8
-			if part2Len < 13 {
+			var part2Len: I64 = 0
+			if authDataLen > 0 {
+				part2Len = authDataLen - 8
+				if part2Len < 13 {
+					part2Len = 13
+				}
+			} else if caps & CLIENT_PLUGIN_AUTH == 0 as U32 {
 				part2Len = 13
 			}
 			if pos + part2Len > payload.Len() {
 				part2Len = payload.Len() - pos
 			}
-			// Strip trailing NUL byte (MySQL sends 12 salt bytes + 0x00 terminator = 13 bytes).
-			var saltCopyLen = part2Len
-			if saltCopyLen > 0 && payload[pos + saltCopyLen - 1] == 0 as U8 {
-				saltCopyLen -= 1
+			if part2Len > 0 {
+				// Strip trailing NUL byte (MySQL sends 12 salt bytes + 0x00 terminator = 13 bytes).
+				var saltCopyLen = part2Len
+				if saltCopyLen > 0 && payload[pos + saltCopyLen - 1] == 0 as U8 {
+					saltCopyLen -= 1
+				}
+				var j: I64 = 0
+				for j < saltCopyLen {
+					nonce.Push(payload[pos + j])
+					j += 1
+				}
+				pos += part2Len
 			}
-			var j: I64 = 0
-			for j < saltCopyLen {
-				nonce.Push(payload[pos + j])
-				j += 1
-			}
-			pos += part2Len
 		}
 
 		if caps & CLIENT_PLUGIN_AUTH != 0 as U32 && pos < payload.Len() {
@@ -1441,6 +1460,9 @@ pub fun DecodeBinaryRow(payload: List[U8], columns: List[ColumnDefinition41]) ->
 			}
 		}
 		i += 1
+	}
+	if pos != payload.Len() {
+		return .Err("mysql: binary row: unexpected trailing bytes (" + FormatI64(payload.Len() - pos) + " extra)")
 	}
 	.Ok(vals)
 }

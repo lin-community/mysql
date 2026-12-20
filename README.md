@@ -110,6 +110,13 @@ LIN_MYSQL_TEST_URL="mysql://root:pass@127.0.0.1:13306/testdb" lin test --no-cach
 docker stop mysql-it
 ```
 
+## Security Notes & Known Limitations
+
+- **Plaintext TCP only**: `std.net.TcpStream` does not perform TLS, so `CLIENT_SSL` is not negotiated. Do not send credentials over untrusted networks without an external TLS tunnel/proxy.
+- **`mysql_clear_password`**: Rejected over plaintext connections (the plugin sends the password in cleartext). Use `caching_sha2_password` or `mysql_native_password`.
+- **RSA public key trust (`caching_sha2_password` full-auth)**: Over a plaintext TCP connection the client requests the server's RSA public key and encrypts the password with RSA-OAEP-SHA1. Because the public key is supplied by the server without certificate verification, an active man-in-the-middle can substitute its own key. This matches stock MySQL client behavior without TLS; use TLS termination/proxy for sensitive deployments.
+- **Pool limits**: `MysqlPool.New(cfg, maxIdle)` keeps its existing signature (using `maxOpen = maxIdle`, or `4` when `maxIdle <= 0`). Use `MysqlPool.NewWithLimits(cfg, maxOpen, maxIdle)` or `MysqlPool.FromDsnWithLimits(dsn, maxOpen, maxIdle)` for explicit `maxOpen` caps. Pooled connections are thread-safe, duplicate `Release` calls are ignored, and uncommitted transactions are automatically rolled back before a connection is cached.
+
 ## License
 
 Apache-2.0

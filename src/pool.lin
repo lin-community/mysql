@@ -4,25 +4,58 @@
 
 @file:When(BuildTarget.HAS_NET)
 
-pub struct MysqlPool {
-	config: MysqlConfig
-	maxIdle: I64
+const DEFAULT_POOL_MAX_OPEN: I64 = 4
+
+struct MysqlPoolState {
 	idle: List[MysqlConn]
+	activeIds: Set[I64]
+	nextConnId: I64
+	maxOpen: I64
+	maxIdle: I64
 	closed: Bool
 }
 
+pub struct MysqlPool {
+	config: MysqlConfig
+	state: Mutex[MysqlPoolState]
+}
+
 def MysqlPool {
-	/// Lightweight connection pool managing idle reusable `MysqlConn` instances.
+	/// Thread-safe connection pool managing reusable `MysqlConn` instances with bounded capacity.
 
 	/// Creates a new `MysqlPool` with up to `maxIdle` cached idle connections.
+	///
+	/// `maxOpen` defaults to `maxIdle` when `maxIdle > 0`, otherwise `4`.
+
 	pub fun New(cfg: MysqlConfig, maxIdle: I64) -> MysqlPool {
-		let cap = if maxIdle < 0 { 0 } else { maxIdle }
+		let idleCap = if maxIdle < 0 { 0 } else { maxIdle }
+		let openCap = if idleCap > 0 { idleCap } else { DEFAULT_POOL_MAX_OPEN }
+		MysqlPool.NewWithLimits(cfg, openCap, idleCap)
+	}
+
+	/// Creates a new `MysqlPool` with explicit `maxOpen` and `maxIdle` limits.
+
+	pub fun NewWithLimits(cfg: MysqlConfig, maxOpen: I64, maxIdle: I64) -> MysqlPool {
+		let openCap = if maxOpen <= 0 { DEFAULT_POOL_MAX_OPEN } else { maxOpen }
+		let idleCap = if maxIdle < 0 {
+			0
+		} else if maxIdle > openCap {
+			openCap
+		} else {
+			maxIdle
+		}
 		let empty: List[MysqlConn] = []
+		let active: Set[I64] = []
 		MysqlPool{
 			config: cfg
-			maxIdle: cap
+			state: Mutex[MysqlPoolState].New(MysqlPoolState{
 			idle: empty
+			activeIds: active
+			nextConnId: 1
+			maxOpen: openCap
+			maxIdle: idleCap
 			closed: false
+		})
 		}
 	}
 
@@ -33,39 +66,232 @@ def MysqlPool {
 		.Ok(MysqlPool.New(cfg, maxIdle))
 	}
 
+	/// Parses a `mysql://` DSN and creates a new `MysqlPool` with explicit `maxOpen`/`maxIdle`.
+
+	pub fun FromDsnWithLimits(dsn: String, maxOpen: I64, maxIdle: I64) -> MysqlPool ! MysqlError {
+		let cfg = match ParseDsn(dsn) {
+			.Ok(c) => c
+			.Err(e) => return .Err(MysqlError.Client(e))
+		}
+		.Ok(MysqlPool.NewWithLimits(cfg, maxOpen, maxIdle))
+	}
+
 	/// Returns the number of currently cached idle connections in the pool.
 
 	pub fun IdleCount(self) -> I64 {
-		self.idle.Len()
+		let out = box (0 as I64)
+		self.state.With((st) => {
+			*out = (*st).idle.Len()
+		})
+		*out
+	}
+
+	/// Returns the number of connections currently checked out from the pool.
+
+	pub fun ActiveCount(self) -> I64 {
+		let out = box (0 as I64)
+		self.state.With((st) => {
+			*out = (*st).activeIds.Len()
+		})
+		*out
+	}
+
+	/// Returns the configured maximum number of simultaneously open connections.
+
+	pub fun MaxOpen(self) -> I64 {
+		let out = box (0 as I64)
+		self.state.With((st) => {
+			*out = (*st).maxOpen
+		})
+		*out
+	}
+
+	/// Returns `true` if the pool has been closed.
+
+	pub fun IsClosed(self) -> Bool {
+		let out = box false
+		self.state.With((st) => {
+			*out = (*st).closed
+		})
+		*out
 	}
 
 	/// Acquires a healthy `MysqlConn` from the pool (reusing an idle connection after `Ping`,
-	/// or dialing a new connection if none are available).
+	/// or dialing a new connection if none are available and `maxOpen` is not reached).
 
 	pub fun Acquire(var self) -> MysqlConn ! MysqlError {
-		if self.closed { return .Err(MysqlError.Client("mysql: pool is closed")) }
-		for self.idle.Len() > 0 {
-			var c = self.idle.Pop()
-			if !c.IsClosed() {
-				match c.Ping() {
-					.Ok(_) => return .Ok(c)
-					.Err(_) => {
-						c.Close()
+		for {
+			let candidate = box Option[MysqlConn].None
+			let reservedId = box (0 as I64)
+			let errMsg = box ""
+			self.state.With((st) => {
+				if (*st).closed {
+					*errMsg = "mysql: pool is closed"
+					return
+				}
+				for (*st).idle.Len() > 0 {
+					var c = (*st).idle.Pop()
+					if !c.IsClosed() {
+						let cid = (*st).nextConnId
+						(*st).nextConnId += 1
+						c.poolId = cid
+						(*st).activeIds.Add(cid)
+						*candidate = .Some(c)
+						return
 					}
 				}
+				if (*st).activeIds.Len() >= (*st).maxOpen {
+					*errMsg = "mysql: pool exhausted (maxOpen=" + FormatI64((*st).maxOpen) + ")"
+					return
+				}
+				let cid = (*st).nextConnId
+				(*st).nextConnId += 1
+				(*st).activeIds.Add(cid)
+				*reservedId = cid
+			})
+
+			if *errMsg != "" { return .Err(MysqlError.Client(*errMsg)) }
+			match *candidate {
+				.Some(c) => {
+					var conn = c
+					match conn.Ping() {
+						.Ok(_) => return .Ok(conn)
+						.Err(_) => {
+							let cid = conn.poolId
+							conn.poolId = 0
+							conn.Close()
+							self.state.With((st) => {
+								_ = (*st).activeIds.Delete(cid)
+							})
+							continue
+						}
+					}
+				}
+				.None => {}
 			}
+
+			let cid = *reservedId
+			var conn = match MysqlConn.Connect(self.config) {
+				.Ok(c) => c
+				.Err(e) => {
+					self.state.With((st) => {
+						_ = (*st).activeIds.Delete(cid)
+					})
+					return .Err(e)
+				}
+			}
+			let closedDuringConnect = box false
+			self.state.With((st) => {
+				if (*st).closed {
+					_ = (*st).activeIds.Delete(cid)
+					*closedDuringConnect = true
+				}
+			})
+			if *closedDuringConnect {
+				conn.Close()
+				return .Err(MysqlError.Client("mysql: pool is closed"))
+			}
+			conn.poolId = cid
+			return .Ok(conn)
 		}
-		MysqlConn.Connect(self.config)
+		.Err(MysqlError.Client("mysql: pool acquire failed"))
 	}
 
-	/// Returns `conn` to the pool for reuse, or closes it if the pool is full or closed.
+	/// Returns `conn` to the pool for reuse, or closes it if the pool is full, closed,
+	/// or the connection is in an uncommitted transaction that cannot be rolled back.
 
 	pub fun Release(var self, var conn: MysqlConn) {
-		if self.closed || conn.IsClosed() || self.idle.Len() >= self.maxIdle {
+		let cid = conn.poolId
+		if cid <= 0 {
 			conn.Close()
 			return
 		}
-		self.idle.Push(conn)
+		let owned = box false
+		let poolClosed = box false
+		self.state.With((st) => {
+			if !(*st).activeIds.Has(cid) { return }
+			_ = (*st).activeIds.Delete(cid)
+			*owned = true
+			*poolClosed = (*st).closed
+		})
+		if !(*owned) {
+			// Duplicate release of an already-returned connection: ignore without closing.
+			return
+		}
+		if *poolClosed || conn.IsClosed() {
+			conn.poolId = 0
+			conn.Close()
+			return
+		}
+		if conn.InTransaction() {
+			if let .Err(_) = conn.Rollback() {
+				conn.poolId = 0
+				conn.Close()
+				return
+			}
+			if conn.InTransaction() {
+				conn.poolId = 0
+				conn.Close()
+				return
+			}
+		}
+		let cached = box false
+		let toCache = conn
+		self.state.With((st) => {
+			if !(*st).closed && (*st).idle.Len() < (*st).maxIdle {
+				(*st).idle.Push(toCache)
+				*cached = true
+			}
+		})
+		if !(*cached) {
+			conn.poolId = 0
+			conn.Close()
+		}
+	}
+
+	fun discard(var self, var conn: MysqlConn) {
+		let cid = conn.poolId
+		if cid > 0 {
+			self.state.With((st) => {
+				_ = (*st).activeIds.Delete(cid)
+			})
+		}
+		conn.poolId = 0
+		conn.Close()
+	}
+
+	fun releaseAfterExec(var self, var conn: MysqlConn, res: ExecResult ! MysqlError) -> ExecResult ! MysqlError {
+		match res {
+			.Ok(ok) => {
+				self.Release(var conn)
+				.Ok(ok)
+			}
+			.Err(err) => {
+				if err.IsServerError() {
+					self.Release(var conn)
+				} else {
+					self.discard(var conn)
+				}
+				.Err(err)
+			}
+		}
+	}
+
+	fun releaseAfterQuery(var self, var conn: MysqlConn, res: QueryResult ! MysqlError) -> QueryResult ! MysqlError {
+		match res {
+			.Ok(ok) => {
+				self.Release(var conn)
+				.Ok(ok)
+			}
+			.Err(err) => {
+				if err.IsServerError() {
+					self.Release(var conn)
+				} else {
+					self.discard(var conn)
+				}
+				.Err(err)
+			}
+		}
 	}
 
 	/// Executes a SQL statement using a pooled connection, automatically returning it on completion.
@@ -73,20 +299,7 @@ def MysqlPool {
 	pub fun Exec(var self, sql: String) -> ExecResult ! MysqlError {
 		var conn = try self.Acquire()
 		let res = conn.Exec(sql)
-		match res {
-			.Ok(ok) => {
-				self.Release(var conn)
-				.Ok(ok)
-			}
-			.Err(err) => {
-				if err.IsServerError() {
-					self.Release(var conn)
-				} else {
-					conn.Close()
-				}
-				.Err(err)
-			}
-		}
+		self.releaseAfterExec(var conn, res)
 	}
 
 	/// Executes a SQL query using a pooled connection, automatically returning it on completion.
@@ -94,20 +307,7 @@ def MysqlPool {
 	pub fun Query(var self, sql: String) -> QueryResult ! MysqlError {
 		var conn = try self.Acquire()
 		let res = conn.Query(sql)
-		match res {
-			.Ok(ok) => {
-				self.Release(var conn)
-				.Ok(ok)
-			}
-			.Err(err) => {
-				if err.IsServerError() {
-					self.Release(var conn)
-				} else {
-					conn.Close()
-				}
-				.Err(err)
-			}
-		}
+		self.releaseAfterQuery(var conn, res)
 	}
 
 	/// Executes a binary prepared statement with parameters using a pooled connection.
@@ -115,20 +315,7 @@ def MysqlPool {
 	pub fun ExecParams(var self, sql: String, params: List[MysqlValue]) -> ExecResult ! MysqlError {
 		var conn = try self.Acquire()
 		let res = conn.ExecParams(sql, params)
-		match res {
-			.Ok(ok) => {
-				self.Release(var conn)
-				.Ok(ok)
-			}
-			.Err(err) => {
-				if err.IsServerError() {
-					self.Release(var conn)
-				} else {
-					conn.Close()
-				}
-				.Err(err)
-			}
-		}
+		self.releaseAfterExec(var conn, res)
 	}
 
 	/// Executes a binary prepared query with parameters using a pooled connection.
@@ -136,29 +323,24 @@ def MysqlPool {
 	pub fun QueryParams(var self, sql: String, params: List[MysqlValue]) -> QueryResult ! MysqlError {
 		var conn = try self.Acquire()
 		let res = conn.QueryParams(sql, params)
-		match res {
-			.Ok(ok) => {
-				self.Release(var conn)
-				.Ok(ok)
-			}
-			.Err(err) => {
-				if err.IsServerError() {
-					self.Release(var conn)
-				} else {
-					conn.Close()
-				}
-				.Err(err)
-			}
-		}
+		self.releaseAfterQuery(var conn, res)
 	}
 
 	/// Closes all cached idle connections and prevents future checkouts.
 
 	pub fun Close(var self) {
-		self.closed = true
-		for self.idle.Len() > 0 {
-			var c = self.idle.Pop()
+		let toClose: List[MysqlConn] = []
+		self.state.With((st) => {
+			(*st).closed = true
+			for (*st).idle.Len() > 0 {
+				toClose.Push((*st).idle.Pop())
+			}
+		})
+		var i: I64 = 0
+		for i < toClose.Len() {
+			var c = toClose[i]
 			c.Close()
+			i += 1
 		}
 	}
 }

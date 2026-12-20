@@ -12,18 +12,31 @@ import std.net
 import std.rand
 
 fun IsIpv4Literal(host: String) -> Bool {
-	if host == "localhost" || host == "" { return true }
+	if host.Len() < 7 || host.Len() > 15 { return false }
 	var dots: I64 = 0
 	var digits: I64 = 0
+	var octet: I64 = 0
+	var leadingZero = false
 	var i: I64 = 0
 	for i < host.Len() {
 		let b = host.ByteAt(i)
 		if b >= b'0' && b <= b'9' {
 			digits += 1
+			if digits > 3 { return false }
+			if digits == 1 {
+				leadingZero = b == b'0'
+			} else if leadingZero {
+				return false
+			}
+			octet = octet * 10 + (b - b'0') as I64
+			if octet > 255 { return false }
 		} else if b == b'.' {
 			if digits == 0 { return false }
 			dots += 1
+			if dots > 3 { return false }
 			digits = 0
+			octet = 0
+			leadingZero = false
 		} else {
 			return false
 		}
@@ -32,44 +45,127 @@ fun IsIpv4Literal(host: String) -> Bool {
 	dots == 3 && digits > 0
 }
 
-fun GenerateOaepSeed20() -> List[U8] {
-	match rand.RandomBytes(20) {
-		.Ok(bs) => {
-			if bs.Len() == 20 { return bs }
-		}
-		.Err(_) => {}
-	}
-	var rng = rand.Rng.New()
-	let out: List[U8] = []
-	var i: I64 = 0
-	for i < 20 {
-		out.Push((rng.NextU64() & 0xFF as U64) as U8)
-		i += 1
-	}
-	out
+fun IsHexDigitByte(b: U8) -> Bool {
+	b >= b'0' && b <= b'9' || b >= b'a' && b <= b'f' || b >= b'A' && b <= b'F'
 }
 
-fun ComputePluginAuthResponse(plugin: String, password: String, nonce: List[U8]) -> List[U8] {
+fun IsIpv6Literal(host: String) -> Bool {
+	let n = host.Len()
+	if n < 2 || n > 45 { return false }
+	var colons: I64 = 0
+	var doubleColons: I64 = 0
+	var groupLen: I64 = 0
+	var groups: I64 = 0
+	var hasDot = false
+	var i: I64 = 0
+	for i < n {
+		let b = host.ByteAt(i)
+		if b == b':' {
+			colons += 1
+			if i + 1 < n && host.ByteAt(i + 1) == b':' {
+				if i + 2 < n && host.ByteAt(i + 2) == b':' { return false }
+				doubleColons += 1
+				if doubleColons > 1 { return false }
+				if groupLen > 0 {
+					groups += 1
+					groupLen = 0
+				}
+				i += 2
+				continue
+			}
+			if i == 0 || i == n - 1 { return false }
+			if groupLen == 0 { return false }
+			groups += 1
+			groupLen = 0
+			i += 1
+		} else if b == b'.' {
+			// Embedded IPv4 suffix (e.g. ::ffff:127.0.0.1)
+			var lastColon: I64 = -1
+			var k = i - 1
+			for k >= 0 {
+				if host.ByteAt(k) == b':' {
+					lastColon = k
+					break
+				}
+				k -= 1
+			}
+			if lastColon < 0 { return false }
+			let v4Part = host.Slice(lastColon + 1, n)
+			if !IsIpv4Literal(v4Part) { return false }
+			hasDot = true
+			groups += 2
+			groupLen = 0
+			break
+		} else if IsHexDigitByte(b) {
+			groupLen += 1
+			if groupLen > 4 { return false }
+			i += 1
+		} else {
+			return false
+		}
+	}
+	if colons == 0 { return false }
+	if !hasDot && groupLen > 0 {
+		groups += 1
+	}
+	if doubleColons == 1 {
+		groups <= 7
+	} else {
+		groups == 8
+	}
+}
+
+fun IsIpLiteral(host: String) -> Bool {
+	IsIpv4Literal(host) || IsIpv6Literal(host)
+}
+
+fun GenerateOaepSeedWith(provider: () -> List[U8] ! String) -> List[U8] ! MysqlError {
+	match provider() {
+		.Ok(bs) => {
+			if bs.Len() != 20 {
+				return .Err(MysqlError.Client("mysql: auth: CSPRNG returned invalid seed length"))
+			}
+			.Ok(bs)
+		}
+		.Err(e) => .Err(MysqlError.Client("mysql: auth: CSPRNG failed: " + e))
+	}
+}
+
+fun GenerateOaepSeed20() -> List[U8] ! MysqlError {
+	GenerateOaepSeedWith(() => {
+		match rand.RandomBytes(20) {
+			.Ok(bs) => .Ok(bs)
+			.Err(e) => .Err(e.ToString())
+		}
+	})
+}
+
+fun ComputePluginAuthResponse(plugin: String, password: String, nonce: List[U8]) -> List[U8] ! MysqlError {
 	if plugin == AUTH_PLUGIN_CACHING_SHA2 {
-		return ScrambleCachingSha2(password, nonce)
+		return .Ok(ScrambleCachingSha2(password, nonce))
+	}
+	if plugin == AUTH_PLUGIN_NATIVE {
+		return .Ok(ScrambleNativePassword(password, nonce))
 	}
 	if plugin == AUTH_PLUGIN_CLEAR {
-		let out = StringToBytes(password)
-		out.Push(0 as U8)
-		return out
+		return .Err(MysqlError.Client("mysql: auth: refusing mysql_clear_password over plaintext TCP connection"))
 	}
-	ScrambleNativePassword(password, nonce)
+	.Err(MysqlError.Client("mysql: auth: unsupported authentication plugin '" + plugin + "'"))
 }
 
 pub struct MysqlConn {
 	stream: net.TcpStream
 	rxBuf: List[U8]
 	rxPos: I64
+	nextSeq: U8
 	serverVersion: String
 	connectionId: U32
 	capabilities: U32
+	statusFlags: U16
+	inTrans: Bool
 	deprecateEof: Bool
 	closed: Bool
+	poolId: I64
 }
 
 def MysqlConn {
@@ -77,8 +173,11 @@ def MysqlConn {
 
 	/// Connects and authenticates to a MySQL server using `cfg`.
 	pub fun Connect(cfg: MysqlConfig) -> MysqlConn ! MysqlError {
-		var dialHost = cfg.host
-		if !IsIpv4Literal(dialHost) {
+		var dialHost = AsciiTrim(cfg.host)
+		if dialHost.Len() == 0 {
+			return .Err(MysqlError.Client("mysql: host must not be empty"))
+		}
+		if !IsIpLiteral(dialHost) {
 			match net.ResolveHost(dialHost) {
 				.Ok(ip) => {
 					dialHost = ip
@@ -100,11 +199,15 @@ def MysqlConn {
 			stream: stream
 			rxBuf: emptyBuf
 			rxPos: 0
+			nextSeq: 0 as U8
 			serverVersion: ""
 			connectionId: 0 as U32
 			capabilities: 0 as U32
+			statusFlags: 0 as U16
+			inTrans: false
 			deprecateEof: false
 			closed: false
+			poolId: 0
 		}
 
 		match conn.PerformHandshake(cfg) {
@@ -143,6 +246,23 @@ def MysqlConn {
 
 	pub fun IsClosed(self) -> Bool {
 		self.closed
+	}
+
+	/// Returns `true` if the connection currently has an active uncommitted transaction.
+
+	pub fun InTransaction(self) -> Bool {
+		self.inTrans
+	}
+
+	/// Returns the most recent server status flags observed on this connection.
+
+	pub fun StatusFlags(self) -> U16 {
+		self.statusFlags
+	}
+
+	fun UpdateStatusFlags(var self, flags: U16) {
+		self.statusFlags = flags
+		self.inTrans = flags & SERVER_STATUS_IN_TRANS != 0 as U16
 	}
 
 	/// Gracefully sends `COM_QUIT` and closes the underlying TCP socket.
@@ -298,6 +418,7 @@ def MysqlConn {
 
 	pub fun Begin(var self) -> Unit ! MysqlError {
 		_ = try self.Exec("START TRANSACTION")
+		self.inTrans = true
 		.Ok(.())
 	}
 
@@ -305,6 +426,7 @@ def MysqlConn {
 
 	pub fun Commit(var self) -> Unit ! MysqlError {
 		_ = try self.Exec("COMMIT")
+		self.inTrans = false
 		.Ok(.())
 	}
 
@@ -312,6 +434,7 @@ def MysqlConn {
 
 	pub fun Rollback(var self) -> Unit ! MysqlError {
 		_ = try self.Exec("ROLLBACK")
+		self.inTrans = false
 		.Ok(.())
 	}
 
@@ -334,11 +457,13 @@ def MysqlConn {
 		.Ok(.())
 	}
 
-	fun SendPayload(self, payload: List[U8], startSeq: U8) -> U8 ! MysqlError {
+	fun SendPayload(var self, payload: List[U8], startSeq: U8) -> U8 ! MysqlError {
 		let framed = EncodePacket(payload, startSeq)
 		try self.SendAllRaw(framed)
 		let chunks = if payload.Len() == 0 { 1 } else { payload.Len() / MAX_PACKET_LEN + 1 }
-		.Ok((startSeq as I64 + chunks & 0xFF) as U8)
+		let next = (startSeq as I64 + chunks & 0xFF) as U8
+		self.nextSeq = next
+		.Ok(next)
 	}
 
 	fun ReadExact(var self, n: I64) -> List[U8] ! MysqlError {
@@ -387,7 +512,12 @@ def MysqlConn {
 		for {
 			let hdr = try self.ReadExact(4)
 			let len = hdr[0] as I64 | hdr[1] as I64 << 8 | hdr[2] as I64 << 16
-			lastSeq = hdr[3]
+			let gotSeq = hdr[3]
+			if gotSeq != self.nextSeq {
+				return .Err(MysqlError.Client("mysql: out-of-order packet sequence: expected " + FormatI64(self.nextSeq as I64) + ", got " + FormatI64(gotSeq as I64)))
+			}
+			lastSeq = gotSeq
+			self.nextSeq = (gotSeq as I64 + 1 & 0xFF) as U8
 			if len > 0 {
 				let chunk = try self.ReadExact(len)
 				var i: I64 = 0
@@ -402,6 +532,7 @@ def MysqlConn {
 	}
 
 	fun PerformHandshake(var self, cfg: MysqlConfig) -> Unit ! MysqlError {
+		self.nextSeq = 0 as U8
 		let initRes = try self.RecvPayload()
 		let initPkt = initRes.0
 		let initSeq = initRes.1
@@ -416,6 +547,7 @@ def MysqlConn {
 
 		self.serverVersion = hs.serverVersion
 		self.connectionId = hs.connectionId
+		self.UpdateStatusFlags(hs.statusFlags)
 
 		let desiredCaps = CLIENT_LONG_PASSWORD | CLIENT_LONG_FLAG | CLIENT_PROTOCOL_41 | CLIENT_TRANSACTIONS | CLIENT_SECURE_CONNECTION | CLIENT_MULTI_RESULTS | CLIENT_PS_MULTI_RESULTS | CLIENT_PLUGIN_AUTH | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA | CLIENT_DEPRECATE_EOF
 		var clientCaps = desiredCaps & hs.capabilityFlags | CLIENT_PROTOCOL_41 | CLIENT_LONG_PASSWORD
@@ -427,7 +559,7 @@ def MysqlConn {
 
 		var activePlugin = if hs.authPluginName.Len() > 0 { hs.authPluginName } else { AUTH_PLUGIN_NATIVE }
 		var activeNonce = hs.authPluginData
-		let initialAuthResp = ComputePluginAuthResponse(activePlugin, cfg.password, activeNonce)
+		let initialAuthResp = try ComputePluginAuthResponse(activePlugin, cfg.password, activeNonce)
 
 		let resp = HandshakeResponse41{
 			capabilityFlags: clientCaps
@@ -455,6 +587,9 @@ def MysqlConn {
 			let tag = pkt[0]
 			if tag == 0x00 as U8 {
 				// Authenticated (OK_Packet)
+				if let .Ok(ok) = ParseOkPacket(pkt, true) {
+					self.UpdateStatusFlags(ok.statusFlags)
+				}
 				return .Ok(.())
 			}
 			if tag == 0xFF as U8 { return .Err(ParseServerErr(pkt)) }
@@ -466,7 +601,7 @@ def MysqlConn {
 				}
 				activePlugin = sw.pluginName
 				activeNonce = sw.authPluginData
-				let switchResp = ComputePluginAuthResponse(activePlugin, cfg.password, activeNonce)
+				let switchResp = try ComputePluginAuthResponse(activePlugin, cfg.password, activeNonce)
 				_ = try self.SendPayload(switchResp, nextSeq)
 				continue
 			}
@@ -497,7 +632,7 @@ def MysqlConn {
 							.Err(e) => return .Err(MysqlError.Client(e))
 						}
 						let pem = BytesToString(keyMore.data)
-						let seed = GenerateOaepSeed20()
+						let seed = try GenerateOaepSeed20()
 						let encrypted = match EncryptCachingSha2PasswordWithSeed(pem, cfg.password, activeNonce, seed) {
 							.Ok(c) => c
 							.Err(e) => return .Err(MysqlError.Client(e))
@@ -524,14 +659,35 @@ def MysqlConn {
 		if pkt[0] != 0xFE as U8 {
 			return .Err(MysqlError.Client("mysql: expected EOF packet (0xFE)"))
 		}
+		if let .Ok(eof) = ParseEofPacket(pkt) {
+			self.UpdateStatusFlags(eof.statusFlags)
+		}
 		.Ok(.())
 	}
 
-	fun ReadExecResponse(var self) -> ExecResult ! MysqlError {
+	fun ParseRowTerminatorStatus(self, rp: List[U8]) -> U16 {
+		if self.deprecateEof {
+			if let .Ok(ok) = ParseOkPacket(rp, true) {
+				return ok.statusFlags
+			}
+		}
+		if let .Ok(eof) = ParseEofPacket(rp) {
+			return eof.statusFlags
+		}
+		0 as U16
+	}
+
+	fun IsRowTerminator(self, rp: List[U8]) -> Bool {
+		if rp.Len() == 0 || rp[0] != 0xFE as U8 { return false }
+		if self.deprecateEof { return rp.Len() < MAX_PACKET_LEN }
+		rp.Len() < 9
+	}
+
+	fun DrainSingleResult(var self) -> U16 ! MysqlError {
 		let firstRes = try self.RecvPayload()
 		let pkt = firstRes.0
 		if pkt.Len() == 0 {
-			return .Err(MysqlError.Client("mysql: empty response packet"))
+			return .Err(MysqlError.Client("mysql: empty response packet while draining multi-result"))
 		}
 		if pkt[0] == 0xFF as U8 { return .Err(ParseServerErr(pkt)) }
 		if pkt[0] == 0x00 as U8 {
@@ -539,18 +695,9 @@ def MysqlConn {
 				.Ok(o) => o
 				.Err(e) => return .Err(MysqlError.Client(e))
 			}
-			return .Ok(ExecResult{
-				affectedRows: ok.affectedRows
-				lastInsertId: ok.lastInsertId
-				statusFlags: ok.statusFlags
-				warnings: ok.warnings
-				info: ok.info
-			})
+			self.UpdateStatusFlags(ok.statusFlags)
+			return .Ok(ok.statusFlags)
 		}
-		if pkt[0] == 0xFB as U8 {
-			return .Err(MysqlError.Client("mysql: LOCAL INFILE is not supported"))
-		}
-		// Unexpected result set for Exec: drain columns and rows so connection stays synced.
 		let colCountRes = match ReadLenEncInt(pkt, 0) {
 			.Ok(r) => r
 			.Err(e) => return .Err(MysqlError.Client(e))
@@ -571,12 +718,81 @@ def MysqlConn {
 				return .Err(MysqlError.Client("mysql: empty packet while draining rows"))
 			}
 			if rp[0] == 0xFF as U8 { return .Err(ParseServerErr(rp)) }
-			if rp[0] == 0xFE as U8 && rp.Len() < MAX_PACKET_LEN { break }
+			if self.IsRowTerminator(rp) {
+				let st = self.ParseRowTerminatorStatus(rp)
+				self.UpdateStatusFlags(st)
+				return .Ok(st)
+			}
 		}
+		.Ok(0 as U16)
+	}
+
+	fun DrainMoreResults(var self, initialStatus: U16) -> Unit ! MysqlError {
+		var status = initialStatus
+		for status & SERVER_MORE_RESULTS_EXISTS != 0 as U16 {
+			status = try self.DrainSingleResult()
+		}
+		.Ok(.())
+	}
+
+	fun ReadExecResponse(var self) -> ExecResult ! MysqlError {
+		let firstRes = try self.RecvPayload()
+		let pkt = firstRes.0
+		if pkt.Len() == 0 {
+			return .Err(MysqlError.Client("mysql: empty response packet"))
+		}
+		if pkt[0] == 0xFF as U8 { return .Err(ParseServerErr(pkt)) }
+		if pkt[0] == 0x00 as U8 {
+			let ok = match ParseOkPacket(pkt, true) {
+				.Ok(o) => o
+				.Err(e) => return .Err(MysqlError.Client(e))
+			}
+			self.UpdateStatusFlags(ok.statusFlags)
+			try self.DrainMoreResults(ok.statusFlags)
+			return .Ok(ExecResult{
+				affectedRows: ok.affectedRows
+				lastInsertId: ok.lastInsertId
+				statusFlags: self.statusFlags
+				warnings: ok.warnings
+				info: ok.info
+			})
+		}
+		if pkt[0] == 0xFB as U8 {
+			return .Err(MysqlError.Client("mysql: LOCAL INFILE is not supported"))
+		}
+		// Unexpected result set for Exec: drain columns, rows, and any additional result sets.
+		let colCountRes = match ReadLenEncInt(pkt, 0) {
+			.Ok(r) => r
+			.Err(e) => return .Err(MysqlError.Client(e))
+		}
+		let colCount = colCountRes.0 as I64
+		var i: I64 = 0
+		for i < colCount {
+			_ = try self.RecvPayload()
+			i += 1
+		}
+		if !self.deprecateEof {
+			try self.ReadExpectedEof()
+		}
+		var endStatus: U16 = 0 as U16
+		for {
+			let rowRes = try self.RecvPayload()
+			let rp = rowRes.0
+			if rp.Len() == 0 {
+				return .Err(MysqlError.Client("mysql: empty packet while draining rows"))
+			}
+			if rp[0] == 0xFF as U8 { return .Err(ParseServerErr(rp)) }
+			if self.IsRowTerminator(rp) {
+				endStatus = self.ParseRowTerminatorStatus(rp)
+				self.UpdateStatusFlags(endStatus)
+				break
+			}
+		}
+		try self.DrainMoreResults(endStatus)
 		.Ok(ExecResult{
 			affectedRows: 0 as U64
 			lastInsertId: 0 as U64
-			statusFlags: 0 as U16
+			statusFlags: self.statusFlags
 			warnings: 0 as U16
 			info: ""
 		})
@@ -590,6 +806,10 @@ def MysqlConn {
 		}
 		if pkt[0] == 0xFF as U8 { return .Err(ParseServerErr(pkt)) }
 		if pkt[0] == 0x00 as U8 {
+			if let .Ok(ok) = ParseOkPacket(pkt, true) {
+				self.UpdateStatusFlags(ok.statusFlags)
+				try self.DrainMoreResults(ok.statusFlags)
+			}
 			let emptyCols: List[ColumnDefinition41] = []
 			let emptyRows: List[MysqlRow] = []
 			return .Ok(QueryResult{ columns: emptyCols; rows: emptyRows })
@@ -618,12 +838,17 @@ def MysqlConn {
 		}
 
 		let rows: List[MysqlRow] = []
+		var endStatus: U16 = 0 as U16
 		for {
 			let rowRes = try self.RecvPayload()
 			let rp = rowRes.0
 			if rp.Len() == 0 { return .Err(MysqlError.Client("mysql: empty row packet")) }
 			if rp[0] == 0xFF as U8 { return .Err(ParseServerErr(rp)) }
-			if rp[0] == 0xFE as U8 && rp.Len() < MAX_PACKET_LEN { break }
+			if self.IsRowTerminator(rp) {
+				endStatus = self.ParseRowTerminatorStatus(rp)
+				self.UpdateStatusFlags(endStatus)
+				break
+			}
 			let vals = if binary {
 				match DecodeBinaryRow(rp, columns) {
 					.Ok(v) => v
@@ -637,6 +862,7 @@ def MysqlConn {
 			}
 			rows.Push(MysqlRow{ columns: columns; values: vals })
 		}
+		try self.DrainMoreResults(endStatus)
 		.Ok(QueryResult{ columns: columns; rows: rows })
 	}
 }

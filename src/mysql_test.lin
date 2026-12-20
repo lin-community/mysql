@@ -878,6 +878,635 @@ fun TestLoopbackMockServerHandshakeAndQuery(t: ^testing.Test) {
 }
 
 @Test
+fun TestP0IpLiteralAuthSecurityAndRandomFailure(t: ^testing.Test) {
+	// MY-7: IPv4 / IPv6 literal detection
+	t.Assert(IsIpv4Literal("127.0.0.1"), "127.0.0.1 is IPv4")
+	t.Assert(IsIpv4Literal("0.0.0.0"), "0.0.0.0 is IPv4")
+	t.Assert(IsIpv4Literal("255.255.255.255"), "255.255.255.255 is IPv4")
+	t.Assert(!IsIpv4Literal("999.1.1.1"), "999.1.1.1 is not IPv4")
+	t.Assert(!IsIpv4Literal("::1"), "::1 is not IPv4")
+	t.Assert(!IsIpv4Literal("localhost"), "localhost is not IPv4")
+	t.Assert(!IsIpv4Literal(""), "empty is not IPv4")
+	t.Assert(!IsIpv4Literal("1.2.3"), "1.2.3 is not IPv4")
+	t.Assert(!IsIpv4Literal("1.2.3.4.5"), "1.2.3.4.5 is not IPv4")
+	t.Assert(!IsIpv4Literal("01.2.3.4"), "leading zeros rejected")
+
+	t.Assert(IsIpv6Literal("::1"), "::1 is IPv6")
+	t.Assert(IsIpv6Literal("fe80::1"), "fe80::1 is IPv6")
+	t.Assert(IsIpv6Literal("2001:db8::8a2e:370:7334"), "full IPv6 literal")
+	t.Assert(IsIpv6Literal("::ffff:127.0.0.1"), "IPv4-mapped IPv6 literal")
+	t.Assert(!IsIpv6Literal("127.0.0.1"), "IPv4 is not IPv6")
+	t.Assert(!IsIpv6Literal(":::"), "::: invalid IPv6")
+	t.Assert(!IsIpv6Literal("gggg::1"), "gggg::1 invalid IPv6")
+	t.Assert(IsIpLiteral("::1"), "::1 is IP literal")
+	t.Assert(!IsIpLiteral("localhost"), "localhost is hostname")
+	t.Assert(!IsIpLiteral(""), "empty is hostname")
+
+	// MY-4 / MY-6: clear_password rejected without TLS; unknown plugin rejected (no silent fallback)
+	let nonce = MakeByteRange(1, 20)
+	match ComputePluginAuthResponse(AUTH_PLUGIN_CLEAR, "pw", nonce) {
+		.Err(e) => t.Assert(e.message.Contains("clear_password"), "clear_password error message: " + e.message)
+		.Ok(_) => t.Fail("mysql_clear_password must be rejected over plaintext TCP")
+	}
+	match ComputePluginAuthResponse("unknown_auth_plugin", "pw", nonce) {
+		.Err(e) => t.Assert(e.message.Contains("unsupported authentication plugin"), "unknown plugin error message: " + e.message)
+		.Ok(_) => t.Fail("unknown authentication plugin must fail")
+	}
+	match ComputePluginAuthResponse(AUTH_PLUGIN_NATIVE, "pw", nonce) {
+		.Ok(bs) => t.Equal(bs.Len(), 20)
+		.Err(e) => t.Fail("native plugin failed: " + e.message)
+	}
+	match ComputePluginAuthResponse(AUTH_PLUGIN_CACHING_SHA2, "pw", nonce) {
+		.Ok(bs) => t.Equal(bs.Len(), 32)
+		.Err(e) => t.Fail("caching_sha2 plugin failed: " + e.message)
+	}
+
+	// MY-5: CSPRNG failure returns error (no insecure RNG fallback)
+	match GenerateOaepSeedWith(() => .Err("entropy source unavailable")) {
+		.Err(e) => t.Assert(e.message.Contains("CSPRNG failed"), "CSPRNG error message: " + e.message)
+		.Ok(_) => t.Fail("CSPRNG failure must not fall back to insecure RNG")
+	}
+	match GenerateOaepSeedWith(() => .Ok([1 as U8, 2 as U8])) {
+		.Err(e) => t.Assert(e.message.Contains("invalid seed length"), "bad seed length error: " + e.message)
+		.Ok(_) => t.Fail("wrong CSPRNG seed length must fail")
+	}
+	match GenerateOaepSeed20() {
+		.Ok(bs) => t.Equal(bs.Len(), 20)
+		.Err(e) => t.Fail("GenerateOaepSeed20 failed: " + e.message)
+	}
+}
+
+@Test
+fun TestP0HandshakeAuthDataLenZeroFloatPrecisionAndTrailingBytes(t: ^testing.Test) {
+	// MY-9: authDataLen == 0 must not consume the plugin name
+	let hsRaw: List[U8] = [10 as U8]
+	let ver = "8.0.0"
+	var i: I64 = 0
+	for i < ver.Len() {
+		hsRaw.Push(ver.ByteAt(i))
+		i += 1
+	}
+	hsRaw.Push(0 as U8)
+	WriteU32Le(hsRaw, 5 as U32)
+	for i < 8 {
+		hsRaw.Push(0x31 as U8)
+		i += 1
+	}
+	hsRaw.Push(0 as U8)
+	let caps = CLIENT_LONG_PASSWORD | CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH
+	WriteU16Le(hsRaw, (caps & 0xFFFF as U32) as U16)
+	hsRaw.Push(45 as U8)
+	WriteU16Le(hsRaw, SERVER_STATUS_AUTOCOMMIT)
+	WriteU16Le(hsRaw, (caps >> 16 as U32 & 0xFFFF as U32) as U16)
+	hsRaw.Push(0 as U8) // auth_plugin_data_len = 0
+	i = 0
+	for i < 10 {
+		hsRaw.Push(0 as U8)
+		i += 1
+	}
+	let pName = AUTH_PLUGIN_NATIVE
+	i = 0
+	for i < pName.Len() {
+		hsRaw.Push(pName.ByteAt(i))
+		i += 1
+	}
+	hsRaw.Push(0 as U8)
+	match ParseInitialHandshakeV10(hsRaw) {
+		.Ok(hs) => {
+			t.Equal(hs.authPluginName, AUTH_PLUGIN_NATIVE)
+			t.Equal(hs.authPluginData.Len(), 8)
+		}
+		.Err(e) => t.Fail("ParseInitialHandshakeV10 authDataLen=0 failed: " + e)
+	}
+
+	// MY-9: ParseF64String precision & bounds
+	match ParseF64String("3.141592653589793238462643383279") {
+		.Some(v) => t.Assert(v > 3.14159265358979 && v < 3.14159265358980, "pi precision")
+		.None => t.Fail("ParseF64String failed on pi")
+	}
+	match ParseF64String("1.5e2") {
+		.Some(v) => t.Equal(v, 150.0)
+		.None => t.Fail("ParseF64String failed on 1.5e2")
+	}
+	match ParseF64String("0.0000000000000000000000001") {
+		.Some(v) => t.Assert(v > 0.0 && v < 1.1e-25, "tiny value precision")
+		.None => t.Fail("ParseF64String failed on tiny value")
+	}
+	match ParseF64String("-123456789012345678901234567890") {
+		.Some(v) => t.Assert(v < -1.0e29 && v > -1.0e30, "long integer magnitude")
+		.None => t.Fail("ParseF64String failed on long integer")
+	}
+	if let .Some(_) = ParseF64String("1.2.3") {
+		t.Fail("ParseF64String must reject extra dot")
+	}
+
+	// MY-9: DecodeBinaryRow rejects unexpected trailing bytes
+	let colRaw = BuildMockColDef("id", MYSQL_TYPE_LONGLONG, 63 as U16, 0 as U16)
+	let col = match ParseColumnDefinition41(colRaw) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("col parse failed: " + e)
+			return
+		}
+	}
+	let cols: List[ColumnDefinition41] = [col]
+	let binRow: List[U8] = [0x00 as U8, 0x00 as U8]
+	WriteU64Le(binRow, 42 as U64)
+	binRow.Push(0xFF as U8) // trailing garbage
+	match DecodeBinaryRow(binRow, cols) {
+		.Ok(_) => t.Fail("DecodeBinaryRow must reject trailing bytes")
+		.Err(e) => t.Assert(e.Contains("trailing"), "trailing bytes error: " + e)
+	}
+	// Without trailing bytes succeeds
+	let goodRow: List[U8] = [0x00 as U8, 0x00 as U8]
+	WriteU64Le(goodRow, 42 as U64)
+	match DecodeBinaryRow(goodRow, cols) {
+		.Ok(vals) => t.Equal(vals.Len(), 1)
+		.Err(e) => t.Fail("DecodeBinaryRow good row failed: " + e)
+	}
+}
+
+fun MockBuildNativeHandshake() -> List[U8] {
+	let hs: List[U8] = [10 as U8]
+	let ver = "8.0.0-mock"
+	var i: I64 = 0
+	for i < ver.Len() {
+		hs.Push(ver.ByteAt(i))
+		i += 1
+	}
+	hs.Push(0 as U8)
+	WriteU32Le(hs, 77 as U32)
+	let salt1 = MakeByteRange(0x31, 8)
+	i = 0
+	for i < 8 {
+		hs.Push(salt1[i])
+		i += 1
+	}
+	hs.Push(0 as U8)
+	let caps = CLIENT_LONG_PASSWORD | CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH | CLIENT_CONNECT_WITH_DB | CLIENT_DEPRECATE_EOF | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA
+	WriteU16Le(hs, (caps & 0xFFFF as U32) as U16)
+	hs.Push(45 as U8)
+	WriteU16Le(hs, SERVER_STATUS_AUTOCOMMIT)
+	WriteU16Le(hs, (caps >> 16 as U32 & 0xFFFF as U32) as U16)
+	hs.Push(21 as U8)
+	i = 0
+	for i < 10 {
+		hs.Push(0 as U8)
+		i += 1
+	}
+	let salt2 = MakeByteRange(0x41, 12)
+	i = 0
+	for i < 12 {
+		hs.Push(salt2[i])
+		i += 1
+	}
+	hs.Push(0 as U8)
+	let pName = AUTH_PLUGIN_NATIVE
+	i = 0
+	for i < pName.Len() {
+		hs.Push(pName.ByteAt(i))
+		i += 1
+	}
+	hs.Push(0 as U8)
+	hs
+}
+
+fun MockOkPacket(statusFlags: U16) -> List[U8] {
+	let pkt: List[U8] = [0x00 as U8]
+	WriteLenEncInt(pkt, 0 as U64)
+	WriteLenEncInt(pkt, 0 as U64)
+	WriteU16Le(pkt, statusFlags)
+	WriteU16Le(pkt, 0 as U16)
+	pkt
+}
+
+fun MockEofOkPacket(statusFlags: U16) -> List[U8] {
+	let pkt: List[U8] = [0xFE as U8]
+	WriteLenEncInt(pkt, 0 as U64)
+	WriteLenEncInt(pkt, 0 as U64)
+	WriteU16Le(pkt, statusFlags)
+	WriteU16Le(pkt, 0 as U16)
+	pkt
+}
+
+@Test
+fun TestP0OutOfOrderSequenceRejected(t: ^testing.Test) {
+	// MY-8: RecvPayload must reject non-contiguous packet sequence numbers.
+	let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listener failed: " + e)
+			return
+		}
+	}
+	let port = listener.Port()
+	let doneCh = Channel[String].New(1)
+	_ = spawn {
+		var srv = match listener.Accept() {
+			.Ok(s) => s
+			.Err(e) => {
+				_ = doneCh <- "accept failed: " + e
+				return
+			}
+		}
+		// Send initial handshake with wrong sequence (5 instead of 0)
+		MockSendPacket(srv, MockBuildNativeHandshake(), 5 as U8)
+		srv.Close()
+		var l = listener
+		l.Close()
+		_ = doneCh <- "ok"
+	}
+	let cfg = MysqlConfig.New("127.0.0.1", port, "tester", "pw", "db")
+	match MysqlConn.Connect(cfg) {
+		.Ok(c) => {
+			var conn = c
+			conn.Close()
+			t.Fail("expected out-of-order sequence to fail connect")
+		}
+		.Err(err) => {
+			t.Assert(err.message.Contains("out-of-order packet sequence"), "expected sequence error, got: " + err.message)
+		}
+	}
+	_ = <-doneCh ?? ""
+}
+
+@Test
+fun TestP0MultiResultSetDrainsCompletely(t: ^testing.Test) {
+	// MY-1: after draining a multi-result-set response, subsequent commands stay synchronized.
+	let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listener failed: " + e)
+			return
+		}
+	}
+	let port = listener.Port()
+	let doneCh = Channel[String].New(1)
+	_ = spawn {
+		var srv = match listener.Accept() {
+			.Ok(s) => s
+			.Err(e) => {
+				_ = doneCh <- "accept failed: " + e
+				return
+			}
+		}
+		srv.SetReadTimeoutMs(5000)
+		MockSendPacket(srv, MockBuildNativeHandshake(), 0 as U8)
+		match MockReadOnePacket(srv) {
+			.Ok(_) => {}
+			.Err(e) => {
+				srv.Close()
+				_ = doneCh <- e
+				return
+			}
+		}
+		MockSendPacket(srv, MockOkPacket(SERVER_STATUS_AUTOCOMMIT), 2 as U8)
+
+		for {
+			let cmdPkt = match MockReadOnePacket(srv) {
+				.Ok(p) => p
+				.Err(_) => break
+			}
+			if cmdPkt.Len() == 0 { break }
+			let cmd = cmdPkt[0]
+			if cmd == COM_QUIT { break }
+			if cmd == COM_PING {
+				MockSendPacket(srv, MockOkPacket(SERVER_STATUS_AUTOCOMMIT), 1 as U8)
+			} else if cmd == COM_QUERY {
+				// Result set 1 with MORE_RESULTS_EXISTS
+				MockSendPacket(srv, [1 as U8], 1 as U8)
+				MockSendPacket(srv, BuildMockColDef("r", MYSQL_TYPE_VAR_STRING, 45 as U16, 0 as U16), 2 as U8)
+				let row1: List[U8] = []
+				WriteLenEncString(row1, "first")
+				MockSendPacket(srv, row1, 3 as U8)
+				MockSendPacket(srv, MockEofOkPacket(SERVER_STATUS_AUTOCOMMIT | SERVER_MORE_RESULTS_EXISTS), 4 as U8)
+				// Result set 2 (final)
+				MockSendPacket(srv, [1 as U8], 5 as U8)
+				MockSendPacket(srv, BuildMockColDef("r", MYSQL_TYPE_VAR_STRING, 45 as U16, 0 as U16), 6 as U8)
+				let row2: List[U8] = []
+				WriteLenEncString(row2, "second")
+				MockSendPacket(srv, row2, 7 as U8)
+				MockSendPacket(srv, MockEofOkPacket(SERVER_STATUS_AUTOCOMMIT), 8 as U8)
+			}
+		}
+		srv.Close()
+		var l = listener
+		l.Close()
+		_ = doneCh <- "ok"
+	}
+
+	let cfg = MysqlConfig.New("127.0.0.1", port, "tester", "pw", "db")
+	var conn = match MysqlConn.Connect(cfg) {
+		.Ok(c) => c
+		.Err(err) => {
+			t.Fail("mock Connect failed: " + err.ToString())
+			return
+		}
+	}
+	match conn.Query("CALL multi()") {
+		.Ok(qr) => {
+			t.Equal(qr.rows.Len(), 1)
+			match qr.rows[0].GetString(0) {
+				.Ok(s) => t.Equal(s, "first")
+				.Err(e) => t.Fail(e)
+			}
+		}
+		.Err(err) => t.Fail("multi-result Query failed: " + err.ToString())
+	}
+	// Connection must remain synchronized: Ping reads the leftover 2nd result set as an OK response if not drained.
+	if let .Err(err) = conn.Ping() {
+		t.Fail("Ping after multi-result Query failed: " + err.ToString())
+	}
+	conn.Close()
+	let res = <-doneCh ?? ""
+	t.Equal(res, "ok")
+}
+
+@Test
+fun TestP0PoolRollbackOnTransactionServerError(t: ^testing.Test) {
+	// MY-2: pooled connection returned after an in-transaction server error must be rolled back first.
+	let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listener failed: " + e)
+			return
+		}
+	}
+	let port = listener.Port()
+	let doneCh = Channel[String].New(1)
+	let rollbackCh = Channel[Bool].New(1)
+	_ = spawn {
+		var srv = match listener.Accept() {
+			.Ok(s) => s
+			.Err(e) => {
+				_ = doneCh <- "accept failed: " + e
+				return
+			}
+		}
+		srv.SetReadTimeoutMs(5000)
+		MockSendPacket(srv, MockBuildNativeHandshake(), 0 as U8)
+		match MockReadOnePacket(srv) {
+			.Ok(_) => {}
+			.Err(e) => {
+				srv.Close()
+				_ = doneCh <- e
+				return
+			}
+		}
+		MockSendPacket(srv, MockOkPacket(SERVER_STATUS_AUTOCOMMIT), 2 as U8)
+		var inTrans = false
+		for {
+			let cmdPkt = match MockReadOnePacket(srv) {
+				.Ok(p) => p
+				.Err(_) => break
+			}
+			if cmdPkt.Len() == 0 { break }
+			let cmd = cmdPkt[0]
+			if cmd == COM_QUIT { break }
+			if cmd == COM_QUERY {
+				let sql = BytesToString(SliceBytes(cmdPkt, 1, cmdPkt.Len()))
+				if sql == "START TRANSACTION" {
+					inTrans = true
+					MockSendPacket(srv, MockOkPacket(SERVER_STATUS_AUTOCOMMIT | SERVER_STATUS_IN_TRANS), 1 as U8)
+				} else if sql == "ROLLBACK" {
+					inTrans = false
+					_ = rollbackCh <- true
+					MockSendPacket(srv, MockOkPacket(SERVER_STATUS_AUTOCOMMIT), 1 as U8)
+				} else if sql == "INSERT bad" {
+					let errPkt: List[U8] = [0xFF as U8]
+					WriteU16Le(errPkt, 1062 as U16)
+					let tail = "#23000Duplicate entry"
+					var k: I64 = 0
+					for k < tail.Len() {
+						errPkt.Push(tail.ByteAt(k))
+						k += 1
+					}
+					MockSendPacket(srv, errPkt, 1 as U8)
+				} else {
+					MockSendPacket(srv, MockOkPacket(SERVER_STATUS_AUTOCOMMIT), 1 as U8)
+				}
+			}
+		}
+		srv.Close()
+		var l = listener
+		l.Close()
+		_ = doneCh <- "ok"
+	}
+
+	let cfg = MysqlConfig.New("127.0.0.1", port, "tester", "pw", "db")
+	var pool = MysqlPool.NewWithLimits(cfg, 1, 1)
+	var conn = match pool.Acquire() {
+		.Ok(c) => c
+		.Err(err) => {
+			t.Fail("Acquire failed: " + err.ToString())
+			return
+		}
+	}
+	if let .Err(err) = conn.Begin() {
+		t.Fail("Begin failed: " + err.ToString())
+	}
+	t.Assert(conn.InTransaction(), "connection should track in-transaction state")
+	match conn.Exec("INSERT bad") {
+		.Ok(_) => t.Fail("expected duplicate error")
+		.Err(err) => t.Assert(err.IsServerError(), "expected server error")
+	}
+	t.Assert(conn.InTransaction(), "connection should still report in-transaction before release")
+	pool.Release(var conn)
+	t.Assert(!conn.InTransaction(), "released connection should be rolled back")
+	t.Equal(pool.IdleCount(), 1)
+	t.Equal(pool.ActiveCount(), 0)
+
+	let sawRollback = <-rollbackCh ?? false
+	t.Assert(sawRollback, "pool must issue ROLLBACK before caching connection")
+	pool.Close()
+	let res = <-doneCh ?? ""
+	t.Equal(res, "ok")
+}
+
+@Test
+fun TestP0PoolMaxOpenAndConcurrency(t: ^testing.Test) {
+	// MY-3: maxOpen limit enforced and pool state is synchronized under concurrent access.
+	let listener1 = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listener1 failed: " + e)
+			return
+		}
+	}
+	let port1 = listener1.Port()
+	let done1 = Channel[String].New(1)
+	_ = spawn {
+		var l = listener1
+		if let .Ok(s) = l.Accept() {
+			var srv = s
+			srv.SetReadTimeoutMs(5000)
+			MockSendPacket(srv, MockBuildNativeHandshake(), 0 as U8)
+			if let .Ok(_) = MockReadOnePacket(srv) {
+				MockSendPacket(srv, MockOkPacket(SERVER_STATUS_AUTOCOMMIT), 2 as U8)
+				for {
+					let cmdPkt = match MockReadOnePacket(srv) {
+						.Ok(p) => p
+						.Err(_) => break
+					}
+					if cmdPkt.Len() == 0 { break }
+					let cmd = cmdPkt[0]
+					if cmd == COM_QUIT { break }
+					if cmd == COM_PING {
+						MockSendPacket(srv, MockOkPacket(SERVER_STATUS_AUTOCOMMIT), 1 as U8)
+					} else if cmd == COM_QUERY {
+						MockSendPacket(srv, MockOkPacket(SERVER_STATUS_AUTOCOMMIT), 1 as U8)
+					}
+				}
+			}
+			srv.Close()
+		}
+		l.Close()
+		_ = done1 <- "ok"
+	}
+
+	let cfg = MysqlConfig.New("127.0.0.1", port1, "tester", "pw", "db")
+	var pool = MysqlPool.NewWithLimits(cfg, 1, 1)
+	t.Equal(pool.MaxOpen(), 1)
+	var c1 = match pool.Acquire() {
+		.Ok(c) => c
+		.Err(err) => {
+			t.Fail("Acquire 1 failed: " + err.ToString())
+			return
+		}
+	}
+	t.Equal(pool.ActiveCount(), 1)
+	// Second acquire must fail while maxOpen=1 is saturated.
+	match pool.Acquire() {
+		.Ok(c2) => {
+			var extra = c2
+			extra.Close()
+			t.Fail("expected pool exhaustion at maxOpen=1")
+		}
+		.Err(err) => t.Assert(err.message.Contains("exhausted"), "expected exhausted error: " + err.message)
+	}
+	pool.Release(var c1)
+	t.Equal(pool.ActiveCount(), 0)
+	t.Equal(pool.IdleCount(), 1)
+
+	// Duplicate release must be ignored (not double-cached).
+	pool.Release(var c1)
+	t.Equal(pool.IdleCount(), 1)
+	pool.Close()
+	let res1 = <-done1 ?? ""
+	t.Equal(res1, "ok")
+
+	// Concurrent Acquire/Query/Release across 2 workers with maxOpen=2.
+	let listener2 = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listener2 failed: " + e)
+			return
+		}
+	}
+	let port2 = listener2.Port()
+	let done2 = Channel[String].New(1)
+	_ = spawn {
+		var l = listener2
+		let workers: List[Task[I64]] = []
+		var i: I64 = 0
+		for i < 2 {
+			if let .Ok(s) = l.Accept() {
+				workers.Push(spawn {
+					var srv = s
+					srv.SetReadTimeoutMs(5000)
+					MockSendPacket(srv, MockBuildNativeHandshake(), 0 as U8)
+					match MockReadOnePacket(srv) {
+						.Ok(_) => {}
+						.Err(_) => {
+							srv.Close()
+							return 0
+						}
+					}
+					MockSendPacket(srv, MockOkPacket(SERVER_STATUS_AUTOCOMMIT), 2 as U8)
+					for {
+						let cmdPkt = match MockReadOnePacket(srv) {
+							.Ok(p) => p
+							.Err(_) => break
+						}
+						if cmdPkt.Len() == 0 { break }
+						let cmd = cmdPkt[0]
+						if cmd == COM_QUIT { break }
+						if cmd == COM_PING {
+							MockSendPacket(srv, MockOkPacket(SERVER_STATUS_AUTOCOMMIT), 1 as U8)
+						} else if cmd == COM_QUERY {
+							MockSendPacket(srv, MockOkPacket(SERVER_STATUS_AUTOCOMMIT), 1 as U8)
+						}
+					}
+					srv.Close()
+					1
+				})
+			}
+			i += 1
+		}
+		var wi: I64 = 0
+		for wi < workers.Len() {
+			_ = workers[wi].Join()
+			wi += 1
+		}
+		l.Close()
+		_ = done2 <- "ok"
+	}
+
+	let cfg2 = MysqlConfig.New("127.0.0.1", port2, "tester", "pw", "db")
+	var pool2 = MysqlPool.NewWithLimits(cfg2, 2, 2)
+	// Pre-open both connections so the mock server's 2 accepts complete deterministically.
+	var pre1 = match pool2.Acquire() {
+		.Ok(c) => c
+		.Err(err) => {
+			t.Fail("pre Acquire 1 failed: " + err.ToString())
+			return
+		}
+	}
+	var pre2 = match pool2.Acquire() {
+		.Ok(c) => c
+		.Err(err) => {
+			t.Fail("pre Acquire 2 failed: " + err.ToString())
+			return
+		}
+	}
+	pool2.Release(var pre1)
+	pool2.Release(var pre2)
+	t.Equal(pool2.IdleCount(), 2)
+
+	let tasks: List[Task[I64]] = []
+	var ti: I64 = 0
+	for ti < 2 {
+		tasks.Push(spawn {
+			var p = pool2
+			var okCount: I64 = 0
+			var k: I64 = 0
+			for k < 3 {
+				match p.Query("SELECT 1") {
+					.Ok(_) => {
+						okCount += 1
+					}
+					.Err(_) => {}
+				}
+				k += 1
+			}
+			okCount
+		})
+		ti += 1
+	}
+	var totalOk: I64 = 0
+	var ji: I64 = 0
+	for ji < tasks.Len() {
+		totalOk += tasks[ji].Join()
+		ji += 1
+	}
+	t.Equal(totalOk, 6)
+	t.Equal(pool2.ActiveCount(), 0)
+	pool2.Close()
+	let res2 = <-done2 ?? ""
+	t.Equal(res2, "ok")
+}
+
+@Test
 fun TestLiveMysqlDockerIntegration(t: ^testing.Test) {
 	let dsn = match os.LookupEnv("LIN_MYSQL_TEST_URL") {
 		.Some(v) => v
