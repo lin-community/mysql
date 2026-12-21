@@ -169,6 +169,7 @@ pub struct MysqlConn {
 	inTrans: Bool
 	deprecateEof: Bool
 	closed: Bool
+	maxPayloadBytes: I64
 	poolId: I64
 	stmtCache: Map[String, PreparedStmt]
 	stmtCacheOrder: List[String]
@@ -179,6 +180,13 @@ def MysqlConn {
 
 	/// Connects and authenticates to a MySQL server using `cfg`.
 	pub fun Connect(cfg: MysqlConfig) -> MysqlConn ! MysqlError {
+		MysqlConn.ConnectWithMaxPayload(cfg, DEFAULT_MAX_PAYLOAD_BYTES)
+	}
+
+	/// Connects and authenticates with an explicit cumulative response payload limit.
+	///
+	/// `maxPayloadBytes <= 0` restores `DEFAULT_MAX_PAYLOAD_BYTES` (64 MiB).
+	pub fun ConnectWithMaxPayload(cfg: MysqlConfig, maxPayloadBytes: I64) -> MysqlConn ! MysqlError {
 		var dialHost = AsciiTrim(cfg.host)
 		if dialHost.Len() == 0 {
 			return .Err(MysqlError.Client("mysql: host must not be empty"))
@@ -215,6 +223,7 @@ def MysqlConn {
 			inTrans: false
 			deprecateEof: false
 			closed: false
+			maxPayloadBytes: if maxPayloadBytes > 0 { maxPayloadBytes } else { DEFAULT_MAX_PAYLOAD_BYTES }
 			poolId: 0
 			stmtCache: stmtCache
 			stmtCacheOrder: stmtCacheOrder
@@ -268,6 +277,19 @@ def MysqlConn {
 
 	pub fun StatusFlags(self) -> U16 {
 		self.statusFlags
+	}
+
+	/// Returns the maximum cumulative response payload size in bytes.
+
+	pub fun MaxPayloadBytes(self) -> I64 {
+		self.maxPayloadBytes
+	}
+
+	/// Sets the maximum cumulative response payload size in bytes.
+	///
+	/// Values `<= 0` restore `DEFAULT_MAX_PAYLOAD_BYTES` (64 MiB).
+	pub fun SetMaxPayloadBytes(var self, maxPayloadBytes: I64) {
+		self.maxPayloadBytes = if maxPayloadBytes > 0 { maxPayloadBytes } else { DEFAULT_MAX_PAYLOAD_BYTES }
 	}
 
 	fun UpdateStatusFlags(var self, flags: U16) {
@@ -543,6 +565,12 @@ def MysqlConn {
 	}
 
 	fun RecvPayload(var self) -> struct(List[U8], U8) ! MysqlError {
+		self.RecvPayloadWithChunkLimit(MAX_PACKET_LEN)
+	}
+
+	fun RecvPayloadWithChunkLimit(var self, chunkLimit: I64) -> struct(List[U8], U8) ! MysqlError {
+		let limit = if self.maxPayloadBytes > 0 { self.maxPayloadBytes } else { DEFAULT_MAX_PAYLOAD_BYTES }
+		let boundary = if chunkLimit > 0 && chunkLimit <= MAX_PACKET_LEN { chunkLimit } else { MAX_PACKET_LEN }
 		let full: List[U8] = []
 		var haveFirst = false
 		var lastSeq: U8 = 0 as U8
@@ -553,13 +581,21 @@ def MysqlConn {
 			if gotSeq != self.nextSeq {
 				return .Err(MysqlError.Client("mysql: out-of-order packet sequence: expected " + FormatI64(self.nextSeq as I64) + ", got " + FormatI64(gotSeq as I64)))
 			}
+			if len > boundary {
+				return .Err(MysqlError.Client("mysql: invalid packet length " + FormatI64(len) + " (limit " + FormatI64(boundary) + ")"))
+			}
+			if full.Len() + len > limit {
+				self.closed = true
+				self.stream.Close()
+				return .Err(MysqlError.Client("mysql: response payload exceeds maximum size of " + FormatI64(limit) + " bytes"))
+			}
 			lastSeq = gotSeq
 			self.nextSeq = (gotSeq as I64 + 1 & 0xFF) as U8
 			var chunk: List[U8] = []
 			if len > 0 {
 				chunk = try self.ReadExact(len)
 			}
-			if len < MAX_PACKET_LEN {
+			if len < boundary {
 				// Single-packet fast path: avoid copying the chunk into an accumulator.
 				if !haveFirst { return .Ok(.(chunk, lastSeq)) }
 				AppendBytes(full, chunk)

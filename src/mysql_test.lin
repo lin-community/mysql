@@ -1131,6 +1131,140 @@ fun TestP0OutOfOrderSequenceRejected(t: ^testing.Test) {
 }
 
 @Test
+fun TestP1RecvPayloadMultiPacketWithinLimit(t: ^testing.Test) {
+	// MF-2: a large multi-packet response below the cumulative limit reassembles normally.
+	let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listener failed: " + e)
+			return
+		}
+	}
+	let port = listener.Port()
+	let doneCh = Channel[String].New(1)
+	_ = spawn {
+		var srv = match listener.Accept() {
+			.Ok(s) => s
+			.Err(e) => {
+				_ = doneCh <- "accept failed: " + e
+				return
+			}
+		}
+		srv.SetReadTimeoutMs(5000)
+		MockSendPacket(srv, MockBuildNativeHandshake(), 0 as U8)
+		match MockReadOnePacket(srv) {
+			.Ok(_) => {}
+			.Err(e) => {
+				srv.Close()
+				_ = doneCh <- e
+				return
+			}
+		}
+		MockSendPacket(srv, MockOkPacket(SERVER_STATUS_AUTOCOMMIT), 2 as U8)
+
+		// Reassemble 150 bytes across 64-byte frames (seq 3, 4, 5).
+		let payload = MakeByteRange(0x10, 150)
+		MockSendPacket(srv, SliceBytes(payload, 0, 64), 3 as U8)
+		MockSendPacket(srv, SliceBytes(payload, 64, 128), 4 as U8)
+		MockSendPacket(srv, SliceBytes(payload, 128, 150), 5 as U8)
+		srv.Close()
+		var l = listener
+		l.Close()
+		_ = doneCh <- "ok"
+	}
+
+	let cfg = MysqlConfig.New("127.0.0.1", port, "tester", "pw", "db")
+	var conn = match MysqlConn.ConnectWithMaxPayload(cfg, 256) {
+		.Ok(c) => c
+		.Err(err) => {
+			t.Fail("mock ConnectWithMaxPayload failed: " + err.ToString())
+			return
+		}
+	}
+	t.Equal(conn.MaxPayloadBytes(), 256)
+	let expected = MakeByteRange(0x10, 150)
+	match conn.RecvPayloadWithChunkLimit(64) {
+		.Ok(res) => {
+			t.Equal(HexEncodeBytes(res.0), HexEncodeBytes(expected))
+			t.Equal(res.1, 5 as U8)
+		}
+		.Err(err) => t.Fail("within-limit multi-packet failed: " + err.ToString())
+	}
+	t.Assert(!conn.IsClosed(), "within-limit connection must remain usable")
+	conn.Close()
+	let res = <-doneCh ?? ""
+	t.Equal(res, "ok")
+}
+
+@Test
+fun TestP1RecvPayloadOverLimitRejectedAndCloses(t: ^testing.Test) {
+	// MF-2: exceeding the cumulative payload limit must abort before reading/appending more
+	// and mark the connection unusable.
+	let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listener failed: " + e)
+			return
+		}
+	}
+	let port = listener.Port()
+	let doneCh = Channel[String].New(1)
+	_ = spawn {
+		var srv = match listener.Accept() {
+			.Ok(s) => s
+			.Err(e) => {
+				_ = doneCh <- "accept failed: " + e
+				return
+			}
+		}
+		srv.SetReadTimeoutMs(5000)
+		MockSendPacket(srv, MockBuildNativeHandshake(), 0 as U8)
+		match MockReadOnePacket(srv) {
+			.Ok(_) => {}
+			.Err(e) => {
+				srv.Close()
+				_ = doneCh <- e
+				return
+			}
+		}
+		MockSendPacket(srv, MockOkPacket(SERVER_STATUS_AUTOCOMMIT), 2 as U8)
+
+		// Four 64-byte frames reach the 256-byte limit. The next frame header declares
+		// another 64 bytes (cumulative 320 > 256) but we intentionally omit its payload:
+		// the client must reject on the header without trying to read/append it.
+		MockSendPacket(srv, MakeByteRange(0x20, 64), 3 as U8)
+		MockSendPacket(srv, MakeByteRange(0x60, 64), 4 as U8)
+		MockSendPacket(srv, MakeByteRange(0xA0, 64), 5 as U8)
+		MockSendPacket(srv, MakeByteRange(0xE0, 64), 6 as U8)
+		let overflowHdr: List[U8] = [64 as U8, 0 as U8, 0 as U8, 7 as U8]
+		_ = srv.Send(BytesToString(overflowHdr))
+		srv.Close()
+		var l = listener
+		l.Close()
+		_ = doneCh <- "ok"
+	}
+
+	let cfg = MysqlConfig.New("127.0.0.1", port, "tester", "pw", "db")
+	var conn = match MysqlConn.ConnectWithMaxPayload(cfg, 256) {
+		.Ok(c) => c
+		.Err(err) => {
+			t.Fail("mock ConnectWithMaxPayload failed: " + err.ToString())
+			return
+		}
+	}
+	match conn.RecvPayloadWithChunkLimit(64) {
+		.Ok(_) => t.Fail("expected cumulative payload limit error")
+		.Err(err) => t.Assert(err.message.Contains("payload exceeds maximum size"), "expected payload limit error, got: " + err.message)
+	}
+	t.Assert(conn.IsClosed(), "connection must be marked closed after payload limit error")
+	if let .Ok(_) = conn.Ping() {
+		t.Fail("Ping on over-limit connection must fail")
+	}
+	let res = <-doneCh ?? ""
+	t.Equal(res, "ok")
+}
+
+@Test
 fun TestP0MultiResultSetDrainsCompletely(t: ^testing.Test) {
 	// MY-1: after draining a multi-result-set response, subsequent commands stay synchronized.
 	let listener = match net.TcpListener.Listen("127.0.0.1", 0) {

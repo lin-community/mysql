@@ -11,6 +11,9 @@
 /// Maximum payload length of a single MySQL packet (16 MiB - 1 = 16,777,215 bytes).
 pub const MAX_PACKET_LEN: I64 = 0xFFFFFF
 
+/// Default maximum cumulative payload size accepted when reassembling multi-packet responses (64 MiB).
+pub const DEFAULT_MAX_PAYLOAD_BYTES: I64 = 0x04000000
+
 /// Default MySQL TCP port.
 pub const DEFAULT_PORT: I64 = 3306
 
