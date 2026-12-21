@@ -439,11 +439,10 @@ pub fun DecodeBinaryRow(payload: List[U8], columns: List[ColumnDefinition41]) ->
 
 /// Encodes a `COM_QUERY` (`0x03`) command payload.
 pub fun EncodeComQuery(sql: String) -> List[U8] {
-	let out: List[U8] = [COM_QUERY]
-	var i: I64 = 0
-	for i < sql.Len() {
-		out.Push(sql.ByteAt(i))
-		i += 1
+	let out: List[U8] = List[U8].WithCapacity(1 + sql.Len())
+	out.Push(COM_QUERY)
+	if sql.Len() > 0 {
+		out.AppendSlice(sql.Bytes())
 	}
 	out
 }
@@ -460,11 +459,10 @@ pub fun EncodeComQuit() -> List[U8] {
 
 /// Encodes a `COM_STMT_PREPARE` (`0x16`) command payload.
 pub fun EncodeComStmtPrepare(sql: String) -> List[U8] {
-	let out: List[U8] = [COM_STMT_PREPARE]
-	var i: I64 = 0
-	for i < sql.Len() {
-		out.Push(sql.ByteAt(i))
-		i += 1
+	let out: List[U8] = List[U8].WithCapacity(1 + sql.Len())
+	out.Push(COM_STMT_PREPARE)
+	if sql.Len() > 0 {
+		out.AppendSlice(sql.Bytes())
 	}
 	out
 }

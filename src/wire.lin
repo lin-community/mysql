@@ -551,20 +551,16 @@ pub fun ReadLenEncInt(buf: List[U8], pos: I64) -> struct(U64, I64) ! String {
 /// Appends a length-encoded byte sequence (`lenenc_str`) to `out`.
 pub fun WriteLenEncBytes(out: List[U8], data: List[U8]) {
 	WriteLenEncInt(out, data.Len() as U64)
-	var i: I64 = 0
-	for i < data.Len() {
-		out.Push(data[i])
-		i += 1
+	if data.Len() > 0 {
+		out.AppendAll(data)
 	}
 }
 
 /// Appends a length-encoded string (`lenenc_str`) to `out`.
 pub fun WriteLenEncString(out: List[U8], s: String) {
 	WriteLenEncInt(out, s.Len() as U64)
-	var i: I64 = 0
-	for i < s.Len() {
-		out.Push(s.ByteAt(i))
-		i += 1
+	if s.Len() > 0 {
+		out.AppendSlice(s.Bytes())
 	}
 }
 
@@ -606,10 +602,8 @@ pub fun ReadNulString(buf: List[U8], pos: I64) -> struct(String, I64) ! String {
 }
 
 fun WriteNulString(out: List[U8], s: String) {
-	var i: I64 = 0
-	for i < s.Len() {
-		out.Push(s.ByteAt(i))
-		i += 1
+	if s.Len() > 0 {
+		out.AppendSlice(s.Bytes())
 	}
 	out.Push(0 as U8)
 }
@@ -628,27 +622,26 @@ pub struct PacketFrame {
 /// (appending a trailing zero-length packet when `payload.Len()` is an exact non-zero multiple of `maxChunk`).
 pub fun EncodePacketWithMaxChunk(payload: List[U8], startSeqId: U8, maxChunk: I64) -> List[U8] {
 	let chunkLimit = if maxChunk <= 0 || maxChunk > MAX_PACKET_LEN { MAX_PACKET_LEN } else { maxChunk }
-	let out: List[U8] = []
-	var seq = startSeqId
 	let total = payload.Len()
-
 	if total == 0 {
-		WriteU24Le(out, 0 as U32)
-		out.Push(seq)
-		return out
+		let emptyOut: List[U8] = List[U8].WithCapacity(4)
+		WriteU24Le(emptyOut, 0 as U32)
+		emptyOut.Push(startSeqId)
+		return emptyOut
 	}
 
+	// Every payload of `total` bytes produces floor(total / chunkLimit) + 1 frames
+	// (including the trailing empty terminator for exact multiples).
+	let frameCount = total / chunkLimit + 1
+	let out: List[U8] = List[U8].WithCapacity(total + 4 * frameCount)
+	var seq = startSeqId
 	var off: I64 = 0
 	for off < total {
 		let rem = total - off
 		let take = if rem > chunkLimit { chunkLimit } else { rem }
 		WriteU24Le(out, take as U32)
 		out.Push(seq)
-		var i: I64 = 0
-		for i < take {
-			out.Push(payload[off + i])
-			i += 1
-		}
+		out.AppendSlice(payload[off..off + take])
 		off += take
 		seq = (seq as I64 + 1 & 0xFF) as U8
 		if take == chunkLimit && off == total {
@@ -692,11 +685,7 @@ pub fun DecodePacketPayloadWithMaxChunk(buf: List[U8], pos: I64, maxChunk: I64) 
 		let frame = res.0
 		curPos = res.1
 		lastSeq = frame.sequenceId
-		var i: I64 = 0
-		for i < frame.payload.Len() {
-			full.Push(frame.payload[i])
-			i += 1
-		}
+		full.AppendAll(frame.payload)
 		if frame.payload.Len() < chunkLimit { break }
 	}
 	.Ok(.(full, lastSeq, curPos))

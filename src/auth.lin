@@ -9,24 +9,17 @@ import std.hash
 
 /// Converts a `String` into a fresh `List[U8]` byte buffer (preserving arbitrary raw bytes).
 pub fun StringToBytes(s: String) -> List[U8] {
-	let out: List[U8] = []
-	var i: I64 = 0
-	for i < s.Len() {
-		out.Push(s.ByteAt(i))
-		i += 1
+	let out: List[U8] = List[U8].WithCapacity(s.Len())
+	if s.Len() > 0 {
+		out.AppendSlice(s.Bytes())
 	}
 	out
 }
 
 /// Converts a `List[U8]` byte buffer into a `String`.
 pub fun BytesToString(bytes: List[U8]) -> String {
-	let sb = StringBuilder.New()
-	var i: I64 = 0
-	for i < bytes.Len() {
-		sb.AppendByte(bytes[i])
-		i += 1
-	}
-	sb.Build()
+	if bytes.Len() == 0 { return "" }
+	String.FromBytes(bytes[0..bytes.Len()])
 }
 
 /// Returns a lowercase hex representation of `bytes`.
@@ -44,56 +37,31 @@ pub fun HexEncodeBytes(bytes: List[U8]) -> String {
 }
 
 fun ConcatBytes(a: List[U8], b: List[U8]) -> List[U8] {
-	let out: List[U8] = []
-	var i: I64 = 0
-	for i < a.Len() {
-		out.Push(a[i])
-		i += 1
-	}
-	i = 0
-	for i < b.Len() {
-		out.Push(b[i])
-		i += 1
-	}
+	let out: List[U8] = List[U8].WithCapacity(a.Len() + b.Len())
+	out.AppendAll(a)
+	out.AppendAll(b)
 	out
 }
 
 fun SliceBytes(src: List[U8], start: I64, end: I64) -> List[U8] {
-	let out: List[U8] = []
-	var i: I64 = if start < 0 { 0 } else { start }
+	let first: I64 = if start < 0 { 0 } else { start }
 	let limit = if end > src.Len() { src.Len() } else { end }
-	for i < limit {
-		out.Push(src[i])
-		i += 1
-	}
+	if limit <= first { return List[U8].WithCapacity(0) }
+	let out: List[U8] = List[U8].WithCapacity(limit - first)
+	out.AppendSlice(src[first..limit])
 	out
 }
 
-/// Appends all bytes of a `String` payload to `dst`.
-///
-/// WORKAROUND(lin): std `List[T]` has no bulk append/preallocation API yet
-/// (see `LIN_ISSUES.md` ISSUE-019), so bytes are appended in a tight loop.
-/// Replace with a bulk list append once std exposes one.
+/// Appends all bytes of a `String` payload to `dst` in one bulk copy.
 fun AppendStringBytes(dst: List[U8], s: String) {
-	let bytes = s.Bytes()
-	let n = bytes.Len()
-	var i: I64 = 0
-	for i < n {
-		dst.Push(bytes[i])
-		i += 1
-	}
+	if s.Len() == 0 { return }
+	dst.AppendSlice(s.Bytes())
 }
 
-/// Appends all bytes of `src` to `dst`.
-///
-/// WORKAROUND(lin): see `LIN_ISSUES.md` ISSUE-019 (no std `List[T]` bulk append).
+/// Appends all bytes of `src` to `dst` in one bulk copy.
 fun AppendBytes(dst: List[U8], src: List[U8]) {
-	let n = src.Len()
-	var i: I64 = 0
-	for i < n {
-		dst.Push(src[i])
-		i += 1
-	}
+	if src.Len() == 0 { return }
+	dst.AppendAll(src)
 }
 
 fun XorEqualLen(a: List[U8], b: List[U8]) -> List[U8] {

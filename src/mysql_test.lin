@@ -14,6 +14,34 @@ fun MakeByteRange(start: I64, count: I64) -> List[U8] {
 	out
 }
 
+fun MakePatternString(count: I64, seed: I64) -> String {
+	let pattern = "0123456789abcdef"
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < count {
+		let idx = (i + seed) % 16
+		sb.AppendByte(pattern.ByteAt(idx))
+		i += 1
+	}
+	sb.Build()
+}
+
+struct MockStmtCacheStats {
+	prepares: I64
+	closes: I64
+	closedIds: List[U32]
+}
+
+fun SnapshotStmtCacheStats(stats: Mutex[MockStmtCacheStats]) -> MockStmtCacheStats {
+	let out = box MockStmtCacheStats{ prepares: 0; closes: 0; closedIds: List[U32].WithCapacity(4) }
+	stats.With((st) => {
+		let ids: List[U32] = List[U32].WithCapacity((*st).closedIds.Len())
+		ids.AppendAll((*st).closedIds)
+		*out = MockStmtCacheStats{ prepares: (*st).prepares; closes: (*st).closes; closedIds: ids }
+	})
+	*out
+}
+
 fun BuildMockColDef(name: String, colType: U8, charset: U16, flags: U16) -> List[U8] {
 	let out: List[U8] = []
 	WriteLenEncString(out, "def")
@@ -626,32 +654,40 @@ fun TestParseDsn(t: ^testing.Test) {
 }
 
 fun MockReadOnePacket(stream: net.TcpStream) -> List[U8] ! String {
-	let buf: List[U8] = []
-	for buf.Len() < 4 {
-		let chunk = try stream.Recv(4096)
+	// Read exactly one wire frame: never over-read past its payload, so back-to-back
+	// client commands (e.g. CloseStmt + Prepare under TCP_NODELAY) are not dropped.
+	let hdr: List[U8] = List[U8].WithCapacity(4)
+	for hdr.Len() < 4 {
+		let chunk = try stream.Recv(4 - hdr.Len())
 		if chunk.Len() == 0 { return .Err("mock: EOF reading header") }
-		var i: I64 = 0
-		for i < chunk.Len() {
-			buf.Push(chunk.ByteAt(i))
-			i += 1
-		}
+		AppendStringBytes(hdr, chunk)
 	}
-	let need = 4 + buf[0] as I64 + (buf[1] as I64 << 8) + (buf[2] as I64 << 16)
-	for buf.Len() < need {
-		let chunk = try stream.Recv(4096)
+	let need = hdr[0] as I64 + (hdr[1] as I64 << 8) + (hdr[2] as I64 << 16)
+	if need == 0 { return .Ok(List[U8].WithCapacity(0)) }
+	let payload: List[U8] = List[U8].WithCapacity(need)
+	for payload.Len() < need {
+		let chunk = try stream.Recv(need - payload.Len())
 		if chunk.Len() == 0 { return .Err("mock: EOF reading payload") }
-		var i: I64 = 0
-		for i < chunk.Len() {
-			buf.Push(chunk.ByteAt(i))
-			i += 1
-		}
+		AppendStringBytes(payload, chunk)
 	}
-	.Ok(SliceBytes(buf, 4, need))
+	.Ok(payload)
 }
 
 fun MockSendPacket(stream: net.TcpStream, payload: List[U8], seq: U8) {
 	let framed = EncodePacket(payload, seq)
-	_ = stream.Send(BytesToString(framed))
+	_ = stream.SendAll(BytesToString(framed))
+}
+
+fun MockSendPacketFragmented(stream: net.TcpStream, payload: List[U8], seq: U8, fragmentSize: I64) {
+	let framed = EncodePacket(payload, seq)
+	let wire = BytesToString(framed)
+	let step = if fragmentSize > 0 { fragmentSize } else { wire.Len() }
+	var off: I64 = 0
+	for off < wire.Len() {
+		let end = if off + step > wire.Len() { wire.Len() } else { off + step }
+		_ = stream.SendAll(wire.Slice(off, end))
+		off = end
+	}
 }
 
 @Test
@@ -1265,6 +1301,133 @@ fun TestP1RecvPayloadOverLimitRejectedAndCloses(t: ^testing.Test) {
 }
 
 @Test
+fun TestP1FragmentedLargePacketAndCompaction(t: ^testing.Test) {
+	// Large single packet (> RX_RECV_CHUNK_SIZE) fragmented by the server, followed by
+	// many row packets that straddle receive-buffer chunk boundaries and force repeated
+	// head compaction. Verifies payload integrity and framing after the buffer recycles.
+	let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listener failed: " + e)
+			return
+		}
+	}
+	let port = listener.Port()
+	let bigLen: I64 = 80000
+	let rowCount: I64 = 256
+	let rowLen: I64 = 600
+	let doneCh = Channel[String].New(1)
+	_ = spawn {
+		var srv = match listener.Accept() {
+			.Ok(s) => s
+			.Err(e) => {
+				_ = doneCh <- "accept failed: " + e
+				return
+			}
+		}
+		srv.SetReadTimeoutMs(10000)
+		MockSendPacket(srv, MockBuildNativeHandshake(), 0 as U8)
+		match MockReadOnePacket(srv) {
+			.Ok(_) => {}
+			.Err(e) => {
+				srv.Close()
+				_ = doneCh <- e
+				return
+			}
+		}
+		MockSendPacket(srv, MockOkPacket(SERVER_STATUS_AUTOCOMMIT), 2 as U8)
+
+		for {
+			let cmdPkt = match MockReadOnePacket(srv) {
+				.Ok(p) => p
+				.Err(_) => break
+			}
+			if cmdPkt.Len() == 0 { break }
+			let cmd = cmdPkt[0]
+			if cmd == COM_QUIT { break }
+			if cmd == COM_PING {
+				MockSendPacket(srv, MockOkPacket(SERVER_STATUS_AUTOCOMMIT), 1 as U8)
+			} else if cmd == COM_QUERY {
+				let sql = BytesToString(SliceBytes(cmdPkt, 1, cmdPkt.Len()))
+				MockSendPacket(srv, [1 as U8], 1 as U8)
+				MockSendPacket(srv, BuildMockColDef("v", MYSQL_TYPE_VAR_STRING, 45 as U16, 0 as U16), 2 as U8)
+				if sql == "SELECT big" {
+					let bigRow: List[U8] = []
+					WriteLenEncString(bigRow, MakePatternString(bigLen, 0))
+					MockSendPacketFragmented(srv, bigRow, 3 as U8, 1024)
+					MockSendPacket(srv, MockEofOkPacket(SERVER_STATUS_AUTOCOMMIT), 4 as U8)
+				} else {
+					var seq: U8 = 3 as U8
+					var i: I64 = 0
+					for i < rowCount {
+						let rowPkt: List[U8] = []
+						WriteLenEncString(rowPkt, MakePatternString(rowLen, i))
+						MockSendPacket(srv, rowPkt, seq)
+						seq = (seq as I64 + 1 & 0xFF) as U8
+						i += 1
+					}
+					MockSendPacket(srv, MockEofOkPacket(SERVER_STATUS_AUTOCOMMIT), seq)
+				}
+			}
+		}
+		srv.Close()
+		var l = listener
+		l.Close()
+		_ = doneCh <- "ok"
+	}
+
+	let cfg = MysqlConfig.New("127.0.0.1", port, "tester", "pw", "db")
+	var conn = match MysqlConn.ConnectWithMaxPayload(cfg, 512 * 1024) {
+		.Ok(c) => c
+		.Err(err) => {
+			t.Fail("mock Connect failed: " + err.ToString())
+			return
+		}
+	}
+	match conn.Query("SELECT big") {
+		.Ok(qr) => {
+			t.Equal(qr.rows.Len(), 1)
+			match qr.rows[0].GetString(0) {
+				.Ok(s) => {
+					t.Equal(s.Len(), bigLen)
+					t.Assert(s == MakePatternString(bigLen, 0), "fragmented large row mismatch")
+				}
+				.Err(e) => t.Fail("large row GetString failed: " + e)
+			}
+		}
+		.Err(err) => t.Fail("fragmented large query failed: " + err.ToString())
+	}
+	match conn.Query("SELECT many") {
+		.Ok(qr) => {
+			t.Equal(qr.rows.Len(), rowCount)
+			var i: I64 = 0
+			for i < qr.rows.Len() {
+				match qr.rows[i].GetString(0) {
+					.Ok(s) => {
+						if s != MakePatternString(rowLen, i) {
+							t.Fail("row " + FormatI64(i) + " mismatch after buffer compaction")
+							break
+						}
+					}
+					.Err(e) => {
+						t.Fail("row " + FormatI64(i) + " GetString failed: " + e)
+						break
+					}
+				}
+				i += 1
+			}
+		}
+		.Err(err) => t.Fail("many-row compaction query failed: " + err.ToString())
+	}
+	if let .Err(err) = conn.Ping() {
+		t.Fail("Ping after fragmented reads failed: " + err.ToString())
+	}
+	conn.Close()
+	let res = <-doneCh ?? ""
+	t.Equal(res, "ok")
+}
+
+@Test
 fun TestP0MultiResultSetDrainsCompletely(t: ^testing.Test) {
 	// MY-1: after draining a multi-result-set response, subsequent commands stay synchronized.
 	let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
@@ -1867,9 +2030,8 @@ fun TestStmtCacheEvictsOldestWhenFull(t: ^testing.Test) {
 	}
 	let port = listener.Port()
 	let doneCh = Channel[String].New(1)
-	let prepares = box (0 as I64)
-	let closes = box (0 as I64)
-	let closedIds: List[U32] = []
+	let initialClosedIds: List[U32] = []
+	let stats = Mutex[MockStmtCacheStats].New(MockStmtCacheStats{ prepares: 0; closes: 0; closedIds: initialClosedIds })
 	_ = spawn {
 		var srv = match listener.Accept() {
 			.Ok(s) => s
@@ -1898,8 +2060,12 @@ fun TestStmtCacheEvictsOldestWhenFull(t: ^testing.Test) {
 			let cmd = cmdPkt[0]
 			if cmd == COM_QUIT { break }
 			if cmd == COM_STMT_PREPARE {
-				*prepares = *prepares + 1
-				let stmtId = *prepares as U32
+				let stmtIdBox = box (0 as U32)
+				stats.With((st) => {
+					(*st).prepares += 1
+					*stmtIdBox = (*st).prepares as U32
+				})
+				let stmtId = *stmtIdBox
 				let prepOk: List[U8] = [0x00 as U8]
 				WriteU32Le(prepOk, stmtId)
 				WriteU16Le(prepOk, 1 as U16)
@@ -1916,11 +2082,14 @@ fun TestStmtCacheEvictsOldestWhenFull(t: ^testing.Test) {
 				MockSendPacket(srv, binRow, 3 as U8)
 				MockSendPacket(srv, MockEofOkPacket(SERVER_STATUS_AUTOCOMMIT), 4 as U8)
 			} else if cmd == COM_STMT_CLOSE {
-				*closes = *closes + 1
-				if cmdPkt.Len() >= 5 {
-					let id = cmdPkt[1] as U32 | cmdPkt[2] as U32 << 8 | cmdPkt[3] as U32 << 16 | cmdPkt[4] as U32 << 24
-					closedIds.Push(id)
-				}
+				let hasId = cmdPkt.Len() >= 5
+				let id = if hasId { cmdPkt[1] as U32 | cmdPkt[2] as U32 << 8 | cmdPkt[3] as U32 << 16 | cmdPkt[4] as U32 << 24 } else { 0 as U32 }
+				stats.With((st) => {
+					(*st).closes += 1
+					if hasId {
+						(*st).closedIds.Push(id)
+					}
+				})
 			}
 		}
 		srv.Close()
@@ -1947,35 +2116,39 @@ fun TestStmtCacheEvictsOldestWhenFull(t: ^testing.Test) {
 		}
 		i += 1
 	}
-	t.Equal(*prepares, 64)
-	t.Equal(*closes, 0)
+	let snap0 = SnapshotStmtCacheStats(stats)
+	t.Equal(snap0.prepares, 64)
+	t.Equal(snap0.closes, 0)
 
 	// 65th distinct statement must evict and close the oldest (id 1) before caching.
 	match conn.QueryParams("SELECT 64", emptyParams) {
 		.Ok(qr) => t.Equal(qr.rows.Len(), 1)
 		.Err(err) => t.Fail("evict QueryParams failed: " + err.ToString())
 	}
-	t.Equal(*prepares, 65)
-	t.Equal(*closes, 1)
-	t.Equal(closedIds.Len(), 1)
-	t.Equal(closedIds[0], 1 as U32)
+	let snap1 = SnapshotStmtCacheStats(stats)
+	t.Equal(snap1.prepares, 65)
+	t.Equal(snap1.closes, 1)
+	t.Equal(snap1.closedIds.Len(), 1)
+	t.Equal(snap1.closedIds[0], 1 as U32)
 
 	// Re-preparing evicted SQL (id 2 now oldest) closes id 2 and prepares id 66.
 	match conn.QueryParams("SELECT 0", emptyParams) {
 		.Ok(qr) => t.Equal(qr.rows.Len(), 1)
 		.Err(err) => t.Fail("re-prepare QueryParams failed: " + err.ToString())
 	}
-	t.Equal(*prepares, 66)
-	t.Equal(*closes, 2)
-	t.Equal(closedIds[1], 2 as U32)
+	let snap2 = SnapshotStmtCacheStats(stats)
+	t.Equal(snap2.prepares, 66)
+	t.Equal(snap2.closes, 2)
+	t.Equal(snap2.closedIds[1], 2 as U32)
 
 	// Still-cached SQL (id 65 for "SELECT 64") must not prepare or close again.
 	match conn.QueryParams("SELECT 64", emptyParams) {
 		.Ok(qr) => t.Equal(qr.rows.Len(), 1)
 		.Err(err) => t.Fail("cached QueryParams failed: " + err.ToString())
 	}
-	t.Equal(*prepares, 66)
-	t.Equal(*closes, 2)
+	let snap3 = SnapshotStmtCacheStats(stats)
+	t.Equal(snap3.prepares, 66)
+	t.Equal(snap3.closes, 2)
 
 	conn.Close()
 	let res = <-doneCh ?? ""
