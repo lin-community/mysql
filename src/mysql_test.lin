@@ -2370,6 +2370,231 @@ fun TestPoolRecoversAfterClientSidePreparedError(t: ^testing.Test) {
 	t.Equal(res, "ok")
 }
 
+fun MockBuildCachingSha2Handshake(connId: U32) -> List[U8] {
+	let hs: List[U8] = [10 as U8]
+	let ver = "8.4.0-mock"
+	var i: I64 = 0
+	for i < ver.Len() {
+		hs.Push(ver.ByteAt(i))
+		i += 1
+	}
+	hs.Push(0 as U8)
+	WriteU32Le(hs, connId)
+	let salt1 = MakeByteRange(0x31, 8)
+	i = 0
+	for i < 8 {
+		hs.Push(salt1[i])
+		i += 1
+	}
+	hs.Push(0 as U8)
+	let caps = CLIENT_LONG_PASSWORD | CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH | CLIENT_CONNECT_WITH_DB | CLIENT_DEPRECATE_EOF | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA
+	WriteU16Le(hs, (caps & 0xFFFF as U32) as U16)
+	hs.Push(45 as U8)
+	WriteU16Le(hs, SERVER_STATUS_AUTOCOMMIT)
+	WriteU16Le(hs, (caps >> 16 as U32 & 0xFFFF as U32) as U16)
+	hs.Push(21 as U8)
+	i = 0
+	for i < 10 {
+		hs.Push(0 as U8)
+		i += 1
+	}
+	let salt2 = MakeByteRange(0x41, 12)
+	i = 0
+	for i < 12 {
+		hs.Push(salt2[i])
+		i += 1
+	}
+	hs.Push(0 as U8)
+	let pName = AUTH_PLUGIN_CACHING_SHA2
+	i = 0
+	for i < pName.Len() {
+		hs.Push(pName.ByteAt(i))
+		i += 1
+	}
+	hs.Push(0 as U8)
+	hs
+}
+
+fun MockCachingSha2PublicPem() -> String {
+	"-----BEGIN PUBLIC KEY-----\n" + "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDBPlhFVlEwwe4HmWEp3myKoaoy\n" + "tPUnNgzy8OQ6YM4BAT9Q3azTLJ0b1OSMOAosJoED4FmvVIo/oFd+tvZoJgRW7V5k\n" + "HaIOircf/5McCq9kDo/VGPYlvq9cGCLqAwJWL+y6cGHMAT8zIhayuZglFeA+fgPU\n" + "3MgR+lGWf0Ug3yAg9QIDAQAB\n" + "-----END PUBLIC KEY-----\n"
+}
+
+@Test
+fun TestP0CachingSha2RejectsPublicKeyRetrievalByDefault(t: ^testing.Test) {
+	// ZD-1: default config must never retrieve an unverified RSA public key over plaintext TCP.
+	let defaultCfg = MysqlConfig.Default()
+	t.Assert(!defaultCfg.allowPublicKeyRetrieval, "MysqlConfig.Default must default allowPublicKeyRetrieval=false")
+	let newCfg = MysqlConfig.New("127.0.0.1", 3306, "tester", "pw", "db")
+	t.Assert(!newCfg.allowPublicKeyRetrieval, "MysqlConfig.New must default allowPublicKeyRetrieval=false")
+	match ParseDsn("mysql://root@127.0.0.1/db") {
+		.Ok(dsnCfg) => t.Assert(!dsnCfg.allowPublicKeyRetrieval, "ParseDsn must default allowPublicKeyRetrieval=false")
+		.Err(e) => t.Fail("ParseDsn failed: " + e)
+	}
+
+	let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listener failed: " + e)
+			return
+		}
+	}
+	let port = listener.Port()
+	let doneCh = Channel[String].New(1)
+	_ = spawn {
+		var srv = match listener.Accept() {
+			.Ok(s) => s
+			.Err(e) => {
+				_ = doneCh <- "accept failed: " + e
+				return
+			}
+		}
+		srv.SetReadTimeoutMs(5000)
+		MockSendPacket(srv, MockBuildCachingSha2Handshake(202 as U32), 0 as U8)
+		match MockReadOnePacket(srv) {
+			.Ok(_) => {}
+			.Err(e) => {
+				srv.Close()
+				_ = doneCh <- "handshake response read failed: " + e
+				return
+			}
+		}
+		let fullAuth: List[U8] = [0x01 as U8, CACHING_SHA2_PERFORM_FULL_AUTH]
+		MockSendPacket(srv, fullAuth, 2 as U8)
+
+		// The client must reject locally and close without sending a public-key request (0x02).
+		let outcome = match MockReadOnePacket(srv) {
+			.Ok(pkt) => {
+				if pkt.Len() > 0 && pkt[0] == CACHING_SHA2_REQUEST_PUBLIC_KEY {
+					"unexpected RSA public-key retrieval request"
+				} else {
+					"unexpected client packet after full-auth request"
+				}
+			}
+			.Err(_) => "ok"
+		}
+		srv.Close()
+		var l = listener
+		l.Close()
+		_ = doneCh <- outcome
+	}
+
+	let cfg = MysqlConfig.New("127.0.0.1", port, "tester", "pw", "db")
+	match MysqlConn.Connect(cfg) {
+		.Ok(c) => {
+			var conn = c
+			conn.Close()
+			t.Fail("expected caching_sha2_password public-key retrieval to be rejected by default")
+		}
+		.Err(err) => {
+			t.Assert(!err.IsServerError(), "expected client-side security error")
+			t.Equal(err.code, 0 as U16)
+			t.Assert(err.message.Contains("allowPublicKeyRetrieval"), "error must mention allowPublicKeyRetrieval: " + err.message)
+			t.Assert(err.message.Contains("TLS"), "error must mention enabling TLS: " + err.message)
+			t.Assert(err.message.Contains("plaintext"), "error must mention plaintext TCP: " + err.message)
+		}
+	}
+	let srvResult = <-doneCh ?? ""
+	t.Equal(srvResult, "ok")
+}
+
+@Test
+fun TestP0CachingSha2ExplicitAllowPublicKeyRetrievalSucceeds(t: ^testing.Test) {
+	// ZD-1: explicit opt-in allows the plaintext RSA-OAEP full-auth flow to proceed.
+	let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listener failed: " + e)
+			return
+		}
+	}
+	let port = listener.Port()
+	let doneCh = Channel[String].New(1)
+	_ = spawn {
+		var srv = match listener.Accept() {
+			.Ok(s) => s
+			.Err(e) => {
+				_ = doneCh <- "accept failed: " + e
+				return
+			}
+		}
+		srv.SetReadTimeoutMs(5000)
+		MockSendPacket(srv, MockBuildCachingSha2Handshake(303 as U32), 0 as U8)
+		match MockReadOnePacket(srv) {
+			.Ok(_) => {}
+			.Err(e) => {
+				srv.Close()
+				_ = doneCh <- "handshake response read failed: " + e
+				return
+			}
+		}
+		let fullAuth: List[U8] = [0x01 as U8, CACHING_SHA2_PERFORM_FULL_AUTH]
+		MockSendPacket(srv, fullAuth, 2 as U8)
+
+		// Expect the client's public-key request (0x02).
+		match MockReadOnePacket(srv) {
+			.Ok(pkt) => {
+				if pkt.Len() != 1 || pkt[0] != CACHING_SHA2_REQUEST_PUBLIC_KEY {
+					srv.Close()
+					_ = doneCh <- "expected public-key retrieval request (0x02)"
+					return
+				}
+			}
+			.Err(e) => {
+				srv.Close()
+				_ = doneCh <- "key request read failed: " + e
+				return
+			}
+		}
+		let keyPkt: List[U8] = [0x01 as U8]
+		AppendStringBytes(keyPkt, MockCachingSha2PublicPem())
+		MockSendPacket(srv, keyPkt, 4 as U8)
+
+		// Expect the RSA-OAEP encrypted password (128 bytes for the 1024-bit test key).
+		match MockReadOnePacket(srv) {
+			.Ok(enc) => {
+				if enc.Len() != 128 {
+					srv.Close()
+					_ = doneCh <- "unexpected encrypted password length"
+					return
+				}
+			}
+			.Err(e) => {
+				srv.Close()
+				_ = doneCh <- "encrypted password read failed: " + e
+				return
+			}
+		}
+		MockSendPacket(srv, MockOkPacket(SERVER_STATUS_AUTOCOMMIT), 6 as U8)
+
+		for {
+			match MockReadOnePacket(srv) {
+				.Ok(pkt) => {
+					if pkt.Len() == 0 || pkt[0] == COM_QUIT { break }
+				}
+				.Err(_) => break
+			}
+		}
+		srv.Close()
+		var l = listener
+		l.Close()
+		_ = doneCh <- "ok"
+	}
+
+	var cfg = MysqlConfig.New("127.0.0.1", port, "tester", "pw", "db")
+	cfg.allowPublicKeyRetrieval = true
+	var conn = match MysqlConn.Connect(cfg) {
+		.Ok(c) => c
+		.Err(err) => {
+			t.Fail("explicit allowPublicKeyRetrieval=true connect failed: " + err.ToString())
+			return
+		}
+	}
+	t.Equal(conn.ConnectionId(), 303 as U32)
+	conn.Close()
+	let srvResult = <-doneCh ?? ""
+	t.Equal(srvResult, "ok")
+}
+
 @Test
 fun TestLiveMysqlDockerIntegration(t: ^testing.Test) {
 	let dsn = match os.LookupEnv("LIN_MYSQL_TEST_URL") {
@@ -2378,11 +2603,21 @@ fun TestLiveMysqlDockerIntegration(t: ^testing.Test) {
 	}
 	if dsn.Len() == 0 { return }
 
+	let baseCfg = match ParseDsn(dsn) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("live ParseDsn failed: " + e)
+			return
+		}
+	}
+	var liveCfg = baseCfg
+	liveCfg.allowPublicKeyRetrieval = true
+
 	// 1. First connection: exercises caching_sha2_password RSA-OAEP full-auth on cold server cache
-	var conn1 = match MysqlConn.ConnectDsn(dsn) {
+	var conn1 = match MysqlConn.Connect(liveCfg) {
 		.Ok(c) => c
 		.Err(err) => {
-			t.Fail("live ConnectDsn #1 failed: " + err.ToString())
+			t.Fail("live Connect #1 failed: " + err.ToString())
 			return
 		}
 	}
@@ -2392,10 +2627,10 @@ fun TestLiveMysqlDockerIntegration(t: ^testing.Test) {
 	}
 
 	// 2. Second connection: exercises caching_sha2_password fast-auth (0x03) once server cache is warm
-	var conn2 = match MysqlConn.ConnectDsn(dsn) {
+	var conn2 = match MysqlConn.Connect(liveCfg) {
 		.Ok(c) => c
 		.Err(err) => {
-			t.Fail("live ConnectDsn #2 (fast-auth) failed: " + err.ToString())
+			t.Fail("live Connect #2 (fast-auth) failed: " + err.ToString())
 			conn1.Close()
 			return
 		}
@@ -2535,24 +2770,20 @@ fun TestLiveMysqlDockerIntegration(t: ^testing.Test) {
 	}
 
 	// 5c. Wrong password auth error check (ER_ACCESS_DENIED_ERROR = 1045 / 28000)
-	match ParseDsn(dsn) {
-		.Ok(baseCfg) => {
-			var badCfg = baseCfg
-			badCfg.password = "definitely_wrong_password_12345"
-			match MysqlConn.Connect(badCfg) {
-				.Ok(c) => {
-					var badConn = c
-					badConn.Close()
-					t.Fail("expected authentication error with wrong password")
-				}
-				.Err(err) => {
-					t.Assert(err.IsServerError(), "expected server auth error")
-					t.Equal(err.code, 1045 as U16)
-					t.Equal(err.sqlState, "28000")
-				}
-			}
+	var badCfg = baseCfg
+	badCfg.password = "definitely_wrong_password_12345"
+	badCfg.allowPublicKeyRetrieval = true
+	match MysqlConn.Connect(badCfg) {
+		.Ok(c) => {
+			var badConn = c
+			badConn.Close()
+			t.Fail("expected authentication error with wrong password")
 		}
-		.Err(e) => t.Fail(e)
+		.Err(err) => {
+			t.Assert(err.IsServerError(), "expected server auth error")
+			t.Equal(err.code, 1045 as U16)
+			t.Equal(err.sqlState, "28000")
+		}
 	}
 
 	// 6. Transactions: ROLLBACK vs COMMIT

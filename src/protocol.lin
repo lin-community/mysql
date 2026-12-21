@@ -840,6 +840,9 @@ pub struct MysqlConfig {
 	pub database: String
 	pub charset: U8
 	pub timeoutMs: I64
+	/// Whether `caching_sha2_password` full-auth over plaintext TCP may request the
+	/// server's RSA public key. Defaults to `false` to prevent MITM key substitution.
+	pub allowPublicKeyRetrieval: Bool
 }
 
 def MysqlConfig {
@@ -853,6 +856,7 @@ def MysqlConfig {
 			database: ""
 			charset: DEFAULT_CHARSET
 			timeoutMs: DEFAULT_TIMEOUT_MS
+			allowPublicKeyRetrieval: false
 		}
 	}
 
@@ -867,6 +871,7 @@ def MysqlConfig {
 			database: database
 			charset: DEFAULT_CHARSET
 			timeoutMs: DEFAULT_TIMEOUT_MS
+			allowPublicKeyRetrieval: false
 		}
 	}
 }

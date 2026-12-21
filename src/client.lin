@@ -716,6 +716,11 @@ def MysqlConn {
 						continue
 					}
 					if more.data.Len() == 1 && more.data[0] == CACHING_SHA2_PERFORM_FULL_AUTH {
+						// Plaintext TCP full-auth would fetch an unverified RSA public key from the
+						// server, enabling MITM key substitution; require explicit opt-in.
+						if !cfg.allowPublicKeyRetrieval {
+							return .Err(MysqlError.Client("mysql: auth: caching_sha2_password full authentication over plaintext TCP requires RSA public key retrieval, which is disabled by default; enable TLS or explicitly set allowPublicKeyRetrieval=true"))
+						}
 						// Request server RSA public key for plaintext TCP full-auth.
 						let reqKey: List[U8] = [CACHING_SHA2_REQUEST_PUBLIC_KEY]
 						_ = try self.SendPayload(reqKey, nextSeq)
