@@ -1026,6 +1026,15 @@ pub fun ParseDsn(dsn: String) -> MysqlConfig ! String {
 						}
 						.None => return .Err("mysql: dsn invalid timeout: " + v)
 					}
+				} else if k == "allowpublickeyretrieval" {
+					let flag = AsciiLower(v)
+					if flag == "true" {
+						cfg.allowPublicKeyRetrieval = true
+					} else if flag == "false" {
+						cfg.allowPublicKeyRetrieval = false
+					} else {
+						return .Err("mysql: dsn invalid allowPublicKeyRetrieval: " + v)
+					}
 				}
 			}
 			if amp == query.Len() { break }

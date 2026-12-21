@@ -653,6 +653,54 @@ fun TestParseDsn(t: ^testing.Test) {
 	}
 }
 
+@Test
+fun TestParseDsnAllowPublicKeyRetrieval(t: ^testing.Test) {
+	// Default remains false (no query parameter)
+	match ParseDsn("mysql://root@127.0.0.1/db") {
+		.Ok(cfg) => t.Assert(!cfg.allowPublicKeyRetrieval, "default must keep allowPublicKeyRetrieval=false")
+		.Err(e) => t.Fail("ParseDsn default failed: " + e)
+	}
+
+	// Explicit true
+	match ParseDsn("mysql://root@127.0.0.1/db?allowPublicKeyRetrieval=true") {
+		.Ok(cfg) => t.Assert(cfg.allowPublicKeyRetrieval, "?allowPublicKeyRetrieval=true must enable")
+		.Err(e) => t.Fail("ParseDsn allowPublicKeyRetrieval=true failed: " + e)
+	}
+
+	// Explicit false
+	match ParseDsn("mysql://root@127.0.0.1/db?allowPublicKeyRetrieval=false") {
+		.Ok(cfg) => t.Assert(!cfg.allowPublicKeyRetrieval, "?allowPublicKeyRetrieval=false must disable")
+		.Err(e) => t.Fail("ParseDsn allowPublicKeyRetrieval=false failed: " + e)
+	}
+
+	// Case-insensitive key and value, combined with other params and URL encoding
+	match ParseDsn("mysql://alice@db.example.com:3307/appdb?charset=utf8mb4&AllowPublicKeyRetrieval=TRUE&timeout=2500") {
+		.Ok(cfg) => {
+			t.Assert(cfg.allowPublicKeyRetrieval, "mixed-case TRUE must enable")
+			t.Equal(cfg.charset, 45 as U8)
+			t.Equal(cfg.timeoutMs, 2500)
+		}
+		.Err(e) => t.Fail("ParseDsn combined params failed: " + e)
+	}
+	match ParseDsn("mysql://root@127.0.0.1/db?timeout=1000&allowPublicKeyRetrieval=FaLsE&charset=utf8mb4") {
+		.Ok(cfg) => {
+			t.Assert(!cfg.allowPublicKeyRetrieval, "mixed-case FaLsE must disable")
+			t.Equal(cfg.timeoutMs, 1000)
+			t.Equal(cfg.charset, 45 as U8)
+		}
+		.Err(e) => t.Fail("ParseDsn combined false failed: " + e)
+	}
+
+	// Invalid values must return a clear error, never be silently ignored
+	let invalidDsn = ["mysql://root@127.0.0.1/db?allowPublicKeyRetrieval=yes", "mysql://root@127.0.0.1/db?allowPublicKeyRetrieval=", "mysql://root@127.0.0.1/db?allowPublicKeyRetrieval=1", "mysql://root@127.0.0.1/db?allowPublicKeyRetrieval=0", "mysql://root@127.0.0.1/db?charset=utf8mb4&allowPublicKeyRetrieval=on"]
+	for dsn in invalidDsn {
+		match ParseDsn(dsn) {
+			.Ok(_) => t.Fail("expected invalid allowPublicKeyRetrieval error for: " + dsn)
+			.Err(e) => t.Assert(e.Contains("allowPublicKeyRetrieval"), "error must mention allowPublicKeyRetrieval: " + e)
+		}
+	}
+}
+
 fun MockReadOnePacket(stream: net.TcpStream) -> List[U8] ! String {
 	// Read exactly one wire frame: never over-read past its payload, so back-to-back
 	// client commands (e.g. CloseStmt + Prepare under TCP_NODELAY) are not dropped.
