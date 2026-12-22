@@ -191,7 +191,14 @@ pub fun Sha1Hex(data: String) -> String {
 
 /// Computes the 32-byte SHA-256 digest of raw byte list `data`.
 pub fun Sha256RawBytes(data: List[U8]) -> List[U8] {
-	hash.Sha256Bytes(BytesToString(data))
+	let digest = hash.Sha256(data.AsSlice())
+	let out = List[U8].WithCapacity(32)
+	var i: I64 = 0
+	for i < 32 {
+		out.Push(digest[i])
+		i += 1
+	}
+	out
 }
 
 // ============================================================================
@@ -220,10 +227,42 @@ pub fun ScrambleCachingSha2(password: String, nonce: List[U8]) -> List[U8] {
 		let empty: List[U8] = []
 		return empty
 	}
-	let stage1 = hash.Sha256Bytes(password)
-	let stage2 = Sha256RawBytes(stage1)
-	let stage3 = Sha256RawBytes(ConcatBytes(stage2, nonce))
-	XorEqualLen(stage1, stage3)
+	// Use `hash.Sha256(Slice[U8]) -> Array[U8, 32]` (stack digest) throughout the
+	// hot authentication path and only allocate the 32-byte response list.
+	let stage1 = hash.Sha256(password.Bytes())
+	let stage2 = hash.Sha256(stage1.AsSlice())
+	var stage3: Array[U8, 32] = Array[U8, 32].Zero()
+	if nonce.Len() <= 20 {
+		var msg: Array[U8, 52] = Array[U8, 52].Zero()
+		var k: I64 = 0
+		for k < 32 {
+			msg[k] = stage2[k]
+			k += 1
+		}
+		let nLen = nonce.Len()
+		k = 0
+		for k < nLen {
+			msg[32 + k] = nonce[k]
+			k += 1
+		}
+		stage3 = hash.Sha256(msg[0..32 + nLen])
+	} else {
+		let msg: List[U8] = List[U8].WithCapacity(32 + nonce.Len())
+		var k: I64 = 0
+		for k < 32 {
+			msg.Push(stage2[k])
+			k += 1
+		}
+		msg.AppendAll(nonce)
+		stage3 = hash.Sha256(msg.AsSlice())
+	}
+	let out: List[U8] = List[U8].WithCapacity(32)
+	var i: I64 = 0
+	for i < 32 {
+		out.Push(stage1[i] ^ stage3[i])
+		i += 1
+	}
+	out
 }
 
 /// Computes `XOR(password || 0x00, nonce)` (repeating `nonce` cyclically) used in
@@ -623,8 +662,10 @@ pub fun ParseRsaPublicKeyPem(pem: String) -> RsaPublicKey ! String {
 	let endIdx = FindSubstr(pem, endMarker, bodyStart)
 	if endIdx < 0 { return .Err("mysql: rsa: missing PEM PUBLIC KEY footer") }
 	let b64Body = pem.Slice(bodyStart, endIdx)
-	let derStr = try encoding.Base64Decode(b64Body)
-	let der = StringToBytes(derStr)
+	let der = match encoding.Base64Decode(b64Body) {
+		.Ok(v) => v
+		.Err(e) => return .Err("mysql: rsa: invalid PEM base64: " + e.ToString())
+	}
 
 	if isPkcs1 { return ParsePkcs1RsaPublicKeyDer(der, 0, der.Len()) }
 

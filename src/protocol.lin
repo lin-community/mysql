@@ -843,6 +843,16 @@ pub struct MysqlConfig {
 	/// Whether `caching_sha2_password` full-auth over plaintext TCP may request the
 	/// server's RSA public key. Defaults to `false` to prevent MITM key substitution.
 	pub allowPublicKeyRetrieval: Bool
+	/// Enables TLS 1.3 transport (`CLIENT_SSL` is negotiated via the TLS record layer
+	/// before MySQL protocol v10 starts). Defaults to `false` for backward compatibility.
+	pub tlsEnabled: Bool = false
+	/// Optional PEM-encoded root CA bundle used to verify the MySQL server certificate.
+	/// When empty, the system trust store is used. Certificate and hostname verification
+	/// are always enabled; there is no insecure-skip-verify option.
+	pub rootCaPem: String = ""
+	/// Optional server name used for certificate hostname verification and SNI.
+	/// When empty, the dialed `host` from the configuration is used.
+	pub serverName: String = ""
 }
 
 def MysqlConfig {
@@ -857,6 +867,9 @@ def MysqlConfig {
 			charset: DEFAULT_CHARSET
 			timeoutMs: DEFAULT_TIMEOUT_MS
 			allowPublicKeyRetrieval: false
+			tlsEnabled: false
+			rootCaPem: ""
+			serverName: ""
 		}
 	}
 
@@ -872,6 +885,9 @@ def MysqlConfig {
 			charset: DEFAULT_CHARSET
 			timeoutMs: DEFAULT_TIMEOUT_MS
 			allowPublicKeyRetrieval: false
+			tlsEnabled: false
+			rootCaPem: ""
+			serverName: ""
 		}
 	}
 }
@@ -918,6 +934,13 @@ fun IndexOfByte(s: String, target: U8, from: I64) -> I64 {
 	-1
 }
 
+fun UrlDecodeString(s: String) -> String ! String {
+	match encoding.UrlDecode(s) {
+		.Ok(bytes) => .Ok(String.FromBytes(bytes.AsSlice()))
+		.Err(e) => .Err(e.ToString())
+	}
+}
+
 /// Parses a `mysql://[user[:password]@]host[:port][/database][?charset=...&timeout=...]` DSN.
 pub fun ParseDsn(dsn: String) -> MysqlConfig ! String {
 	let trimmed = AsciiTrim(dsn)
@@ -941,7 +964,7 @@ pub fun ParseDsn(dsn: String) -> MysqlConfig ! String {
 	if slashIdx >= 0 {
 		authority = rest.Slice(0, slashIdx)
 		let rawDb = rest.Slice(slashIdx + 1, rest.Len())
-		cfg.database = try encoding.UrlDecode(rawDb)
+		cfg.database = try UrlDecodeString(rawDb)
 	}
 
 	// Split user[:password]@host[:port] using the LAST '@' so passwords may contain '@'
@@ -952,10 +975,10 @@ pub fun ParseDsn(dsn: String) -> MysqlConfig ! String {
 		hostPort = authority.Slice(atIdx + 1, authority.Len())
 		let colonIdx = IndexOfByte(userInfo, b':', 0)
 		if colonIdx >= 0 {
-			cfg.user = try encoding.UrlDecode(userInfo.Slice(0, colonIdx))
-			cfg.password = try encoding.UrlDecode(userInfo.Slice(colonIdx + 1, userInfo.Len()))
+			cfg.user = try UrlDecodeString(userInfo.Slice(0, colonIdx))
+			cfg.password = try UrlDecodeString(userInfo.Slice(colonIdx + 1, userInfo.Len()))
 		} else {
-			cfg.user = try encoding.UrlDecode(userInfo)
+			cfg.user = try UrlDecodeString(userInfo)
 			cfg.password = ""
 		}
 	}
@@ -1010,7 +1033,7 @@ pub fun ParseDsn(dsn: String) -> MysqlConfig ! String {
 				let eq = IndexOfByte(pair, b'=', 0)
 				let k = AsciiLower(if eq >= 0 { pair.Slice(0, eq) } else { pair })
 				let rawV = if eq >= 0 { pair.Slice(eq + 1, pair.Len()) } else { "" }
-				let v = try encoding.UrlDecode(rawV)
+				let v = try UrlDecodeString(rawV)
 				if k == "charset" || k == "collation" {
 					match ParseCharsetOption(v) {
 						.Some(cs) => {

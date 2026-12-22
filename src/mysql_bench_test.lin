@@ -1,5 +1,6 @@
 @file:When(BuildTarget.IS_TEST)
 
+import std.net
 import std.testing
 
 @Bench
@@ -100,4 +101,75 @@ fun BenchDecodeTextRow(b: ^testing.Bench) {
 			.Err(_) => b.Keep(0)
 		}
 	})
+}
+
+@Bench
+fun BenchCachingSha2AuthScramble(b: ^testing.Bench) {
+	let nonce = MakeByteRange(0x31, 20)
+	b.SetBytes(20)
+	b.Iter(() => {
+		let resp = ScrambleCachingSha2("correct-horse-battery-staple", nonce)
+		b.Keep(resp.Len())
+	})
+}
+
+struct BenchTransportHolder {
+	tr: Transport
+}
+
+@Bench
+fun BenchPlainTransportWrite1KB(b: ^testing.Bench) {
+	let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(_) => return
+	}
+	let port = listener.Port() as U16
+	let accepted = Channel[Bool].New(1)
+	let drainTask = spawn {
+		var srv = match listener.Accept() {
+			.Ok(s) => s
+			.Err(_) => {
+				_ = accepted <- false
+				return false
+			}
+		}
+		_ = accepted <- true
+		var s = srv
+		let buf: List[U8] = List[U8].WithCapacity(16384)
+		for {
+			buf.Clear()
+			match s.Read(buf, 16384) {
+				.Ok(n) => {
+					if n == 0 { break }
+				}
+				.Err(_) => break
+			}
+		}
+		s.Close()
+		true
+	}
+	var tcp = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port)) {
+		.Ok(s) => s
+		.Err(_) => {
+			var l = listener
+			l.Close()
+			_ = <-accepted ?? false
+			_ = drainTask.Join()
+			return
+		}
+	}
+	_ = <-accepted ?? false
+	let holder = box BenchTransportHolder{ tr: Transport.Plain(tcp) }
+	let payload = MakeByteRange(0, 1024)
+	b.SetBytes(payload.Len())
+	b.Iter(() => {
+		match (*holder).tr.WriteAll(payload.AsSlice()) {
+			.Ok(_) => b.Keep(payload.Len())
+			.Err(_) => b.Keep(0)
+		}
+	})
+	(*holder).tr.Close()
+	var l = listener
+	l.Close()
+	_ = drainTask.Join()
 }

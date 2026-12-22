@@ -1,8 +1,9 @@
-//! High-level networked MySQL client (`MysqlConn`) built on `std.net.TcpStream`.
+//! High-level networked MySQL client (`MysqlConn`) built on the unified `Plain | Tls` transport.
 //!
 //! Supports `mysql_native_password`, `caching_sha2_password` (both fast-auth and pure-Lin
-//! RSA-OAEP-SHA1 full-auth over plaintext TCP for stock MySQL 8.0/8.4), auth plugin switching,
-//! text queries, binary prepared statements, and transactions.
+//! RSA-OAEP-SHA1 full-auth for stock MySQL 8.0/8.4), `CLIENT_SSL` TLS 1.3 upgrade with
+//! default certificate + hostname verification, auth plugin switching, text queries,
+//! binary prepared statements, and transactions.
 //!
 //! Available on all targets with `BuildTarget.HAS_NET`.
 
@@ -10,6 +11,8 @@
 
 import std.net
 import std.rand
+import std.time
+import tls
 
 const RX_RECV_CHUNK_SIZE: I64 = 16384
 const RX_COMPACT_THRESHOLD: I64 = 4096
@@ -158,7 +161,7 @@ fun ComputePluginAuthResponse(plugin: String, password: String, nonce: List[U8])
 }
 
 pub struct MysqlConn {
-	stream: net.TcpStream
+	stream: Transport
 	rxBuf: List[U8]
 	rxPos: I64
 	nextSeq: U8
@@ -191,23 +194,39 @@ def MysqlConn {
 		if dialHost.Len() == 0 {
 			return .Err(MysqlError.Client("mysql: host must not be empty"))
 		}
-		if !IsIpLiteral(dialHost) {
-			match net.ResolveHost(dialHost) {
-				.Ok(ip) => {
-					dialHost = ip
-				}
-				.Err(e) => return .Err(MysqlError.Client("mysql: DNS resolve failed for '" + dialHost + "': " + e))
+		if cfg.port < 0 || cfg.port > 65535 {
+			return .Err(MysqlError.Client("mysql: invalid port " + I64ToString(cfg.port)))
+		}
+		let dialAddr = if IsIpLiteral(dialHost) {
+			match net.SocketAddr.FromHostPort(dialHost, cfg.port as U16) {
+				.Some(a) => a
+				.None => return .Err(MysqlError.Client("mysql: invalid IP literal '" + dialHost + "'"))
 			}
+		} else {
+			let ips = match net.Resolve(dialHost) {
+				.Ok(list) => list
+				.Err(e) => return .Err(MysqlError.Client("mysql: DNS resolve failed for '" + dialHost + "': " + e.ToString()))
+			}
+			if ips.Len() == 0 {
+				return .Err(MysqlError.Client("mysql: DNS resolve failed for '" + dialHost + "'"))
+			}
+			net.SocketAddr.New(ips[0], cfg.port as U16)
 		}
-		var stream = match net.TcpStream.Connect(dialHost, cfg.port) {
+		let connectOpts = net.ConnectOptions{
+			timeout: if cfg.timeoutMs > 0 { time.Duration.FromMillis(cfg.timeoutMs) } else { time.Duration.Zero() }
+			noDelay: true
+			keepAlive: false
+		}
+		var tcp = match net.TcpStream.ConnectWith(dialAddr, connectOpts) {
 			.Ok(s) => s
-			.Err(e) => return .Err(MysqlError.Client("mysql: connect failed: " + e))
+			.Err(e) => return .Err(MysqlError.Client("mysql: connect failed: " + e.ToString()))
 		}
-		_ = stream.SetNoDelay(true)
+		_ = tcp.SetNoDelay(true)
 		if cfg.timeoutMs > 0 {
-			stream.SetReadTimeoutMs(cfg.timeoutMs)
-			stream.SetWriteTimeoutMs(cfg.timeoutMs)
+			tcp.SetReadTimeout(time.Duration.FromMillis(cfg.timeoutMs))
+			tcp.SetWriteTimeout(time.Duration.FromMillis(cfg.timeoutMs))
 		}
+		let stream = Transport.Plain(tcp)
 
 		let rxInit: List[U8] = List[U8].WithCapacity(RX_RECV_CHUNK_SIZE)
 		let stmtCache: Map[String, PreparedStmt] = [:]
@@ -298,7 +317,7 @@ def MysqlConn {
 		self.inTrans = flags & SERVER_STATUS_IN_TRANS != 0 as U16
 	}
 
-	/// Gracefully sends `COM_QUIT` and closes the underlying TCP socket.
+	/// Gracefully sends `COM_QUIT` and closes the underlying transport.
 
 	pub fun Close(var self) {
 		if self.closed { return }
@@ -495,11 +514,10 @@ def MysqlConn {
 
 	// --- Internal Wire Transport & Handshake ---
 
-	fun SendAllRaw(self, data: List[U8]) -> Unit ! MysqlError {
-		let wire = BytesToString(data)
-		match self.stream.SendAll(wire) {
+	fun SendAllRaw(var self, data: List[U8]) -> Unit ! MysqlError {
+		match self.stream.WriteAll(data.AsSlice()) {
 			.Ok(_) => .Ok(.())
-			.Err(e) => .Err(MysqlError.Client("mysql: tcp send error: " + e))
+			.Err(e) => .Err(MysqlError.Client("mysql: tcp send error: " + e.ToString()))
 		}
 	}
 
@@ -553,14 +571,15 @@ def MysqlConn {
 				self.rxBuf.Reserve(stillNeed)
 			}
 			for self.rxBuf.Len() - self.rxPos < n {
-				match self.stream.Recv(RX_RECV_CHUNK_SIZE) {
-					.Ok(chunk) => {
-						if chunk.Len() == 0 {
+				let limit = n - (self.rxBuf.Len() - self.rxPos)
+				let maxRead = if limit < RX_RECV_CHUNK_SIZE { limit } else { RX_RECV_CHUNK_SIZE }
+				match self.stream.ReadInto(self.rxBuf, maxRead) {
+					.Ok(got) => {
+						if got == 0 {
 							return .Err(MysqlError.Client("mysql: unexpected EOF from server"))
 						}
-						AppendStringBytes(self.rxBuf, chunk)
 					}
-					.Err(e) => return .Err(MysqlError.Client("mysql: tcp recv error: " + e))
+					.Err(e) => return .Err(MysqlError.Client("mysql: tcp recv error: " + e.ToString()))
 				}
 			}
 		}
@@ -630,6 +649,51 @@ def MysqlConn {
 		.Ok(.(full, lastSeq))
 	}
 
+	fun UpgradeTls(var self, cfg: MysqlConfig) -> Unit ! MysqlError {
+		let tcp = match self.stream {
+			.Plain(s) => s
+			.Tls(_) => return .Err(MysqlError.Client("mysql: tls: connection is already encrypted"))
+		}
+		var tlsCfg = tls.TlsClientConfig.Default()
+		if cfg.timeoutMs > 0 {
+			tlsCfg.readTimeoutMs = cfg.timeoutMs
+			tlsCfg.writeTimeoutMs = cfg.timeoutMs
+		}
+		if cfg.rootCaPem.Len() > 0 {
+			match tlsCfg.AddRootCaPem(cfg.rootCaPem) {
+				.Ok(_) => {}
+				.Err(e) => {
+					var t = tcp
+					t.Close()
+					return .Err(MysqlError.Client("mysql: tls: invalid root CA PEM: " + e))
+				}
+			}
+		}
+		var serverName = AsciiTrim(cfg.serverName)
+		if serverName.Len() == 0 {
+			serverName = AsciiTrim(cfg.host)
+		}
+		if serverName.Len() == 0 {
+			var t = tcp
+			t.Close()
+			return .Err(MysqlError.Client("mysql: tls: server name must not be empty"))
+		}
+		tlsCfg.serverName = serverName
+		// Certificate and hostname verification stay enabled by default; never
+		// silently fall back to plaintext if the TLS 1.3 handshake fails.
+		match tls.TlsClient.Handshake(tcp, serverName, tlsCfg) {
+			.Ok(stream) => {
+				self.stream = Transport.Tls(stream)
+				.Ok(.())
+			}
+			.Err(e) => {
+				var t = tcp
+				t.Close()
+				.Err(MysqlError.Client("mysql: tls handshake failed: " + e))
+			}
+		}
+	}
+
 	fun PerformHandshake(var self, cfg: MysqlConfig) -> Unit ! MysqlError {
 		self.nextSeq = 0 as U8
 		let initRes = try self.RecvPayload()
@@ -653,6 +717,27 @@ def MysqlConn {
 		if cfg.database.Len() > 0 && hs.capabilityFlags & CLIENT_CONNECT_WITH_DB != 0 as U32 {
 			clientCaps = clientCaps | CLIENT_CONNECT_WITH_DB
 		}
+		var respSeq = (initSeq as I64 + 1 & 0xFF) as U8
+		if cfg.tlsEnabled {
+			if hs.capabilityFlags & CLIENT_SSL == 0 as U32 {
+				return .Err(MysqlError.Client("mysql: tls: server does not advertise CLIENT_SSL; refusing plaintext downgrade"))
+			}
+			clientCaps = clientCaps | CLIENT_SSL
+			// MySQL protocol v10 TLS upgrade: SSLRequest packet (plaintext) followed by
+			// the TLS 1.3 handshake, then HandshakeResponse41 over the encrypted stream.
+			let sslReq: List[U8] = []
+			WriteU32Le(sslReq, clientCaps)
+			WriteU32Le(sslReq, DEFAULT_MAX_PACKET_SIZE)
+			sslReq.Push(cfg.charset)
+			var z: I64 = 0
+			for z < 23 {
+				sslReq.Push(0 as U8)
+				z += 1
+			}
+			_ = try self.SendPayload(sslReq, respSeq)
+			try self.UpgradeTls(cfg)
+			respSeq = (respSeq as I64 + 1 & 0xFF) as U8
+		}
 		self.capabilities = clientCaps
 		self.deprecateEof = clientCaps & CLIENT_DEPRECATE_EOF != 0 as U32
 
@@ -669,7 +754,6 @@ def MysqlConn {
 			database: cfg.database
 			authPluginName: activePlugin
 		}
-		let respSeq = (initSeq as I64 + 1 & 0xFF) as U8
 		_ = try self.SendPayload(EncodeHandshakeResponse41(resp), respSeq)
 
 		var rounds: I64 = 0
@@ -716,6 +800,14 @@ def MysqlConn {
 						continue
 					}
 					if more.data.Len() == 1 && more.data[0] == CACHING_SHA2_PERFORM_FULL_AUTH {
+						// Over TLS the secure channel sends the NUL-terminated password directly
+						// (MySQL secure-transport full-auth), without RSA public key retrieval.
+						if self.stream.IsTls() {
+							let clearPw = StringToBytes(cfg.password)
+							clearPw.Push(0 as U8)
+							_ = try self.SendPayload(clearPw, nextSeq)
+							continue
+						}
 						// Plaintext TCP full-auth would fetch an unverified RSA public key from the
 						// server, enabling MITM key substitution; require explicit opt-in.
 						if !cfg.allowPublicKeyRetrieval {

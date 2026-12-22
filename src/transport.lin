@@ -1,0 +1,129 @@
+//! Unified `Plain | Tls` stream transport for `MysqlConn`.
+//!
+//! `Plain` wraps `std.net.TcpStream` using `std.net` v2 zero-copy `TcpStream.Write`
+//! and append-style `TcpStream.Read` (no `List[U8] <-> String` staging). `Tls` wraps a pure-Lin TLS 1.3
+//! `tls.TlsStream` established with certificate and hostname verification
+//! enabled by default. The transport never downgrades TLS to plaintext.
+//!
+//! Available on all targets with `BuildTarget.HAS_NET`.
+
+@file:When(BuildTarget.HAS_NET)
+
+import std.io
+import std.net
+import std.time
+import tls
+
+/// Underlying stream for a MySQL connection: plaintext TCP or TLS 1.3.
+pub enum Transport {
+	Plain(net.TcpStream)
+	Tls(tls.TlsStream)
+}
+
+def Transport {
+	/// Appends up to `max` bytes into `buf` and returns the byte count.
+	///
+	/// Returns `.Ok(0)` on clean EOF. Plaintext TCP reads directly into `buf`
+	/// (append-style zero-copy); TLS reads a decrypted record and appends its bytes.
+	pub fun ReadInto(var self, buf: List[U8], max: I64) -> I64 ! io.IoError {
+		if max < 0 {
+			return .Err(io.IoError.New(.InvalidInput, "mysql: negative read limit"))
+		}
+		if max == 0 { return .Ok(0) }
+		match *self {
+			.Plain(s) => {
+				var tcp = s
+				tcp.Read(buf, max)
+			}
+			.Tls(s) => {
+				var stream = s
+				let res: I64 ! io.IoError = match stream.Read(max) {
+					.Ok(chunk) => {
+						if chunk.Len() == 0 {
+							.Ok(0)
+						} else {
+							buf.AppendSlice(chunk.AsSlice())
+							.Ok(chunk.Len())
+						}
+					}
+					.Err(msg) => .Err(io.IoError.New(.Other, msg))
+				}
+				*self = Transport.Tls(stream)
+				res
+			}
+		}
+	}
+
+	/// Writes all bytes of `data` using zero-copy `TcpStream.Write` on plain TCP.
+	pub fun WriteAll(var self, data: Slice[U8]) -> Unit ! io.IoError {
+		if data.Len() == 0 { return .Ok(.()) }
+		match *self {
+			.Plain(s) => {
+				var tcp = s
+				var off: I64 = 0
+				for off < data.Len() {
+					match tcp.Write(data[off..data.Len()]) {
+						.Ok(sent) => {
+							if sent <= 0 {
+								return .Err(io.IoError.New(.WriteZero, "mysql: tcp connection closed during send"))
+							}
+							off += sent
+						}
+						.Err(e) => return .Err(e)
+					}
+				}
+				.Ok(.())
+			}
+			.Tls(s) => {
+				var stream = s
+				let payload: List[U8] = List[U8].WithCapacity(data.Len())
+				payload.AppendSlice(data)
+				let res: Unit ! io.IoError = match stream.WriteAll(payload) {
+					.Ok(_) => .Ok(.())
+					.Err(msg) => .Err(io.IoError.New(.Other, msg))
+				}
+				*self = Transport.Tls(stream)
+				res
+			}
+		}
+	}
+
+	/// Returns `true` when this transport is encrypted with TLS 1.3.
+	pub fun IsTls(self) -> Bool {
+		match self {
+			.Plain(_) => false
+			.Tls(_) => true
+		}
+	}
+
+	/// Applies read/write timeouts to plain TCP. TLS timeouts are fixed at handshake
+	/// time from the connection configuration because the TLS 1.3 record layer owns
+	/// the underlying stream.
+	pub fun SetTimeoutMs(var self, timeoutMs: I64) {
+		if timeoutMs <= 0 { return }
+		let d = time.Duration.FromMillis(timeoutMs)
+		match *self {
+			.Plain(s) => {
+				var tcp = s
+				tcp.SetReadTimeout(d)
+				tcp.SetWriteTimeout(d)
+			}
+			.Tls(_) => {}
+		}
+	}
+
+	/// Closes the underlying stream (idempotent).
+	pub fun Close(var self) {
+		match *self {
+			.Plain(s) => {
+				var tcp = s
+				tcp.Close()
+			}
+			.Tls(s) => {
+				var stream = s
+				stream.Close()
+				*self = Transport.Tls(stream)
+			}
+		}
+	}
+}

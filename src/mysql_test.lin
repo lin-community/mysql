@@ -1,8 +1,11 @@
 @file:When(BuildTarget.IS_TEST)
 
+import std.io
 import std.net
 import std.os
 import std.testing
+import std.time
+import tls
 
 fun MakeByteRange(start: I64, count: I64) -> List[U8] {
 	let out: List[U8] = []
@@ -704,61 +707,105 @@ fun TestParseDsnAllowPublicKeyRetrieval(t: ^testing.Test) {
 fun MockReadOnePacket(stream: net.TcpStream) -> List[U8] ! String {
 	// Read exactly one wire frame: never over-read past its payload, so back-to-back
 	// client commands (e.g. CloseStmt + Prepare under TCP_NODELAY) are not dropped.
+	var s = stream
 	let hdr: List[U8] = List[U8].WithCapacity(4)
 	for hdr.Len() < 4 {
-		let chunk = try stream.Recv(4 - hdr.Len())
-		if chunk.Len() == 0 { return .Err("mock: EOF reading header") }
-		AppendStringBytes(hdr, chunk)
+		let got = match s.Read(hdr, 4 - hdr.Len()) {
+			.Ok(n) => n
+			.Err(e) => return .Err(e.ToString())
+		}
+		if got == 0 { return .Err("mock: EOF reading header") }
 	}
 	let need = hdr[0] as I64 + (hdr[1] as I64 << 8) + (hdr[2] as I64 << 16)
 	if need == 0 { return .Ok(List[U8].WithCapacity(0)) }
 	let payload: List[U8] = List[U8].WithCapacity(need)
 	for payload.Len() < need {
-		let chunk = try stream.Recv(need - payload.Len())
-		if chunk.Len() == 0 { return .Err("mock: EOF reading payload") }
-		AppendStringBytes(payload, chunk)
+		let got = match s.Read(payload, need - payload.Len()) {
+			.Ok(n) => n
+			.Err(e) => return .Err(e.ToString())
+		}
+		if got == 0 { return .Err("mock: EOF reading payload") }
+	}
+	.Ok(payload)
+}
+
+fun MockReadOnePacketTls(var stream: tls.TlsStream) -> List[U8] ! String {
+	let hdr: List[U8] = List[U8].WithCapacity(4)
+	for hdr.Len() < 4 {
+		let chunk = match stream.Read(4 - hdr.Len()) {
+			.Ok(v) => v
+			.Err(e) => return .Err(e)
+		}
+		if chunk.Len() == 0 { return .Err("mock tls: EOF reading header") }
+		hdr.AppendSlice(chunk.AsSlice())
+	}
+	let need = hdr[0] as I64 + (hdr[1] as I64 << 8) + (hdr[2] as I64 << 16)
+	if need == 0 { return .Ok(List[U8].WithCapacity(0)) }
+	let payload: List[U8] = List[U8].WithCapacity(need)
+	for payload.Len() < need {
+		let chunk = match stream.Read(need - payload.Len()) {
+			.Ok(v) => v
+			.Err(e) => return .Err(e)
+		}
+		if chunk.Len() == 0 { return .Err("mock tls: EOF reading payload") }
+		payload.AppendSlice(chunk.AsSlice())
 	}
 	.Ok(payload)
 }
 
 fun MockSendPacket(stream: net.TcpStream, payload: List[U8], seq: U8) {
+	var s = stream
 	let framed = EncodePacket(payload, seq)
-	_ = stream.SendAll(BytesToString(framed))
+	match io.WriteAll(var s, framed.AsSlice()) {
+		.Ok(_) => {}
+		.Err(_) => {}
+	}
 }
 
 fun MockSendPacketFragmented(stream: net.TcpStream, payload: List[U8], seq: U8, fragmentSize: I64) {
+	var s = stream
 	let framed = EncodePacket(payload, seq)
-	let wire = BytesToString(framed)
-	let step = if fragmentSize > 0 { fragmentSize } else { wire.Len() }
+	let step = if fragmentSize > 0 { fragmentSize } else { framed.Len() }
 	var off: I64 = 0
-	for off < wire.Len() {
-		let end = if off + step > wire.Len() { wire.Len() } else { off + step }
-		_ = stream.SendAll(wire.Slice(off, end))
+	for off < framed.Len() {
+		let end = if off + step > framed.Len() { framed.Len() } else { off + step }
+		match io.WriteAll(var s, framed[off..end]) {
+			.Ok(_) => {}
+			.Err(_) => {}
+		}
 		off = end
+	}
+}
+
+fun MockSendPacketTls(var stream: tls.TlsStream, payload: List[U8], seq: U8) {
+	let framed = EncodePacket(payload, seq)
+	match stream.WriteAll(framed) {
+		.Ok(_) => {}
+		.Err(_) => {}
 	}
 }
 
 @Test
 fun TestLoopbackMockServerHandshakeAndQuery(t: ^testing.Test) {
-	let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("TcpListener.Listen failed: " + e)
+			t.Fail("TcpListener.Listen failed: " + e.ToString())
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 
 	let doneCh = Channel[String].New(1)
 	_ = spawn {
 		var srv = match listener.Accept() {
 			.Ok(s) => s
 			.Err(e) => {
-				_ = doneCh <- "accept failed: " + e
+				_ = doneCh <- "accept failed: " + e.ToString()
 				return
 			}
 		}
-		srv.SetReadTimeoutMs(5000)
+		srv.SetReadTimeout(time.Duration.FromMillis(5000))
 
 		// 1. Send InitialHandshakeV10 advertising caching_sha2_password
 		let hs: List[U8] = [10 as U8]
@@ -1155,6 +1202,58 @@ fun MockBuildNativeHandshake() -> List[U8] {
 	hs
 }
 
+fun MockBuildTlsHandshake(connId: U32) -> List[U8] {
+	let hs: List[U8] = [10 as U8]
+	let ver = "8.0.0-mock-tls"
+	var i: I64 = 0
+	for i < ver.Len() {
+		hs.Push(ver.ByteAt(i))
+		i += 1
+	}
+	hs.Push(0 as U8)
+	WriteU32Le(hs, connId)
+	let salt1 = MakeByteRange(0x31, 8)
+	i = 0
+	for i < 8 {
+		hs.Push(salt1[i])
+		i += 1
+	}
+	hs.Push(0 as U8)
+	let caps = CLIENT_LONG_PASSWORD | CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH | CLIENT_CONNECT_WITH_DB | CLIENT_DEPRECATE_EOF | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA | CLIENT_SSL
+	WriteU16Le(hs, (caps & 0xFFFF as U32) as U16)
+	hs.Push(45 as U8)
+	WriteU16Le(hs, SERVER_STATUS_AUTOCOMMIT)
+	WriteU16Le(hs, (caps >> 16 as U32 & 0xFFFF as U32) as U16)
+	hs.Push(21 as U8)
+	i = 0
+	for i < 10 {
+		hs.Push(0 as U8)
+		i += 1
+	}
+	let salt2 = MakeByteRange(0x41, 12)
+	i = 0
+	for i < 12 {
+		hs.Push(salt2[i])
+		i += 1
+	}
+	hs.Push(0 as U8)
+	let pName = AUTH_PLUGIN_NATIVE
+	i = 0
+	for i < pName.Len() {
+		hs.Push(pName.ByteAt(i))
+		i += 1
+	}
+	hs.Push(0 as U8)
+	hs
+}
+
+fun MockBuildTlsHandshakeNoSsl(connId: U32) -> List[U8] {
+	// Native handshake without CLIENT_SSL: a TLS-required client must refuse to downgrade.
+	let hs = MockBuildNativeHandshake()
+	_ = connId
+	hs
+}
+
 fun MockOkPacket(statusFlags: U16) -> List[U8] {
 	let pkt: List[U8] = [0x00 as U8]
 	WriteLenEncInt(pkt, 0 as U64)
@@ -1176,20 +1275,20 @@ fun MockEofOkPacket(statusFlags: U16) -> List[U8] {
 @Test
 fun TestP0OutOfOrderSequenceRejected(t: ^testing.Test) {
 	// MY-8: RecvPayload must reject non-contiguous packet sequence numbers.
-	let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener failed: " + e)
+			t.Fail("listener failed: " + e.ToString())
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	let doneCh = Channel[String].New(1)
 	_ = spawn {
 		var srv = match listener.Accept() {
 			.Ok(s) => s
 			.Err(e) => {
-				_ = doneCh <- "accept failed: " + e
+				_ = doneCh <- "accept failed: " + e.ToString()
 				return
 			}
 		}
@@ -1217,24 +1316,24 @@ fun TestP0OutOfOrderSequenceRejected(t: ^testing.Test) {
 @Test
 fun TestP1RecvPayloadMultiPacketWithinLimit(t: ^testing.Test) {
 	// MF-2: a large multi-packet response below the cumulative limit reassembles normally.
-	let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener failed: " + e)
+			t.Fail("listener failed: " + e.ToString())
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	let doneCh = Channel[String].New(1)
 	_ = spawn {
 		var srv = match listener.Accept() {
 			.Ok(s) => s
 			.Err(e) => {
-				_ = doneCh <- "accept failed: " + e
+				_ = doneCh <- "accept failed: " + e.ToString()
 				return
 			}
 		}
-		srv.SetReadTimeoutMs(5000)
+		srv.SetReadTimeout(time.Duration.FromMillis(5000))
 		MockSendPacket(srv, MockBuildNativeHandshake(), 0 as U8)
 		match MockReadOnePacket(srv) {
 			.Ok(_) => {}
@@ -1284,24 +1383,24 @@ fun TestP1RecvPayloadMultiPacketWithinLimit(t: ^testing.Test) {
 fun TestP1RecvPayloadOverLimitRejectedAndCloses(t: ^testing.Test) {
 	// MF-2: exceeding the cumulative payload limit must abort before reading/appending more
 	// and mark the connection unusable.
-	let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener failed: " + e)
+			t.Fail("listener failed: " + e.ToString())
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	let doneCh = Channel[String].New(1)
 	_ = spawn {
 		var srv = match listener.Accept() {
 			.Ok(s) => s
 			.Err(e) => {
-				_ = doneCh <- "accept failed: " + e
+				_ = doneCh <- "accept failed: " + e.ToString()
 				return
 			}
 		}
-		srv.SetReadTimeoutMs(5000)
+		srv.SetReadTimeout(time.Duration.FromMillis(5000))
 		MockSendPacket(srv, MockBuildNativeHandshake(), 0 as U8)
 		match MockReadOnePacket(srv) {
 			.Ok(_) => {}
@@ -1321,7 +1420,7 @@ fun TestP1RecvPayloadOverLimitRejectedAndCloses(t: ^testing.Test) {
 		MockSendPacket(srv, MakeByteRange(0xA0, 64), 5 as U8)
 		MockSendPacket(srv, MakeByteRange(0xE0, 64), 6 as U8)
 		let overflowHdr: List[U8] = [64 as U8, 0 as U8, 0 as U8, 7 as U8]
-		_ = srv.Send(BytesToString(overflowHdr))
+		_ = srv.Write(overflowHdr.AsSlice())
 		srv.Close()
 		var l = listener
 		l.Close()
@@ -1353,14 +1452,14 @@ fun TestP1FragmentedLargePacketAndCompaction(t: ^testing.Test) {
 	// Large single packet (> RX_RECV_CHUNK_SIZE) fragmented by the server, followed by
 	// many row packets that straddle receive-buffer chunk boundaries and force repeated
 	// head compaction. Verifies payload integrity and framing after the buffer recycles.
-	let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener failed: " + e)
+			t.Fail("listener failed: " + e.ToString())
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	let bigLen: I64 = 80000
 	let rowCount: I64 = 256
 	let rowLen: I64 = 600
@@ -1369,11 +1468,11 @@ fun TestP1FragmentedLargePacketAndCompaction(t: ^testing.Test) {
 		var srv = match listener.Accept() {
 			.Ok(s) => s
 			.Err(e) => {
-				_ = doneCh <- "accept failed: " + e
+				_ = doneCh <- "accept failed: " + e.ToString()
 				return
 			}
 		}
-		srv.SetReadTimeoutMs(10000)
+		srv.SetReadTimeout(time.Duration.FromMillis(10000))
 		MockSendPacket(srv, MockBuildNativeHandshake(), 0 as U8)
 		match MockReadOnePacket(srv) {
 			.Ok(_) => {}
@@ -1478,24 +1577,24 @@ fun TestP1FragmentedLargePacketAndCompaction(t: ^testing.Test) {
 @Test
 fun TestP0MultiResultSetDrainsCompletely(t: ^testing.Test) {
 	// MY-1: after draining a multi-result-set response, subsequent commands stay synchronized.
-	let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener failed: " + e)
+			t.Fail("listener failed: " + e.ToString())
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	let doneCh = Channel[String].New(1)
 	_ = spawn {
 		var srv = match listener.Accept() {
 			.Ok(s) => s
 			.Err(e) => {
-				_ = doneCh <- "accept failed: " + e
+				_ = doneCh <- "accept failed: " + e.ToString()
 				return
 			}
 		}
-		srv.SetReadTimeoutMs(5000)
+		srv.SetReadTimeout(time.Duration.FromMillis(5000))
 		MockSendPacket(srv, MockBuildNativeHandshake(), 0 as U8)
 		match MockReadOnePacket(srv) {
 			.Ok(_) => {}
@@ -1570,25 +1669,25 @@ fun TestP0MultiResultSetDrainsCompletely(t: ^testing.Test) {
 @Test
 fun TestP0PoolRollbackOnTransactionServerError(t: ^testing.Test) {
 	// MY-2: pooled connection returned after an in-transaction server error must be rolled back first.
-	let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener failed: " + e)
+			t.Fail("listener failed: " + e.ToString())
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	let doneCh = Channel[String].New(1)
 	let rollbackCh = Channel[Bool].New(1)
 	_ = spawn {
 		var srv = match listener.Accept() {
 			.Ok(s) => s
 			.Err(e) => {
-				_ = doneCh <- "accept failed: " + e
+				_ = doneCh <- "accept failed: " + e.ToString()
 				return
 			}
 		}
-		srv.SetReadTimeoutMs(5000)
+		srv.SetReadTimeout(time.Duration.FromMillis(5000))
 		MockSendPacket(srv, MockBuildNativeHandshake(), 0 as U8)
 		match MockReadOnePacket(srv) {
 			.Ok(_) => {}
@@ -1671,20 +1770,20 @@ fun TestP0PoolRollbackOnTransactionServerError(t: ^testing.Test) {
 @Test
 fun TestP0PoolMaxOpenAndConcurrency(t: ^testing.Test) {
 	// MY-3: maxOpen limit enforced and pool state is synchronized under concurrent access.
-	let listener1 = match net.TcpListener.Listen("127.0.0.1", 0) {
+	let listener1 = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener1 failed: " + e)
+			t.Fail("listener1 failed: " + e.ToString())
 			return
 		}
 	}
-	let port1 = listener1.Port()
+	let port1 = listener1.Port() as I64
 	let done1 = Channel[String].New(1)
 	_ = spawn {
 		var l = listener1
 		if let .Ok(s) = l.Accept() {
 			var srv = s
-			srv.SetReadTimeoutMs(5000)
+			srv.SetReadTimeout(time.Duration.FromMillis(5000))
 			MockSendPacket(srv, MockBuildNativeHandshake(), 0 as U8)
 			if let .Ok(_) = MockReadOnePacket(srv) {
 				MockSendPacket(srv, MockOkPacket(SERVER_STATUS_AUTOCOMMIT), 2 as U8)
@@ -1741,14 +1840,14 @@ fun TestP0PoolMaxOpenAndConcurrency(t: ^testing.Test) {
 	t.Equal(res1, "ok")
 
 	// Concurrent Acquire/Query/Release across 2 workers with maxOpen=2.
-	let listener2 = match net.TcpListener.Listen("127.0.0.1", 0) {
+	let listener2 = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener2 failed: " + e)
+			t.Fail("listener2 failed: " + e.ToString())
 			return
 		}
 	}
-	let port2 = listener2.Port()
+	let port2 = listener2.Port() as I64
 	let done2 = Channel[String].New(1)
 	_ = spawn {
 		var l = listener2
@@ -1758,7 +1857,7 @@ fun TestP0PoolMaxOpenAndConcurrency(t: ^testing.Test) {
 			if let .Ok(s) = l.Accept() {
 				workers.Push(spawn {
 					var srv = s
-					srv.SetReadTimeoutMs(5000)
+					srv.SetReadTimeout(time.Duration.FromMillis(5000))
 					MockSendPacket(srv, MockBuildNativeHandshake(), 0 as U8)
 					match MockReadOnePacket(srv) {
 						.Ok(_) => {}
@@ -1872,25 +1971,25 @@ fun TestStmtCacheReuseAndCaseInsensitiveColumnIndex(t: ^testing.Test) {
 	t.Assert(!AsciiEqualFold("AbC", "aBd"), "AsciiEqualFold negative")
 
 	// Statement cache: repeated QueryParams with the same SQL prepares only once.
-	let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener failed: " + e)
+			t.Fail("listener failed: " + e.ToString())
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	let doneCh = Channel[String].New(1)
 	let counts = box (0 as I64)
 	_ = spawn {
 		var srv = match listener.Accept() {
 			.Ok(s) => s
 			.Err(e) => {
-				_ = doneCh <- "accept failed: " + e
+				_ = doneCh <- "accept failed: " + e.ToString()
 				return
 			}
 		}
-		srv.SetReadTimeoutMs(5000)
+		srv.SetReadTimeout(time.Duration.FromMillis(5000))
 		MockSendPacket(srv, MockBuildNativeHandshake(), 0 as U8)
 		match MockReadOnePacket(srv) {
 			.Ok(_) => {}
@@ -2069,14 +2168,14 @@ fun TestPoolDsnStructuredErrorsAndLimits(t: ^testing.Test) {
 
 @Test
 fun TestStmtCacheEvictsOldestWhenFull(t: ^testing.Test) {
-	let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener failed: " + e)
+			t.Fail("listener failed: " + e.ToString())
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	let doneCh = Channel[String].New(1)
 	let initialClosedIds: List[U32] = []
 	let stats = Mutex[MockStmtCacheStats].New(MockStmtCacheStats{ prepares: 0; closes: 0; closedIds: initialClosedIds })
@@ -2084,11 +2183,11 @@ fun TestStmtCacheEvictsOldestWhenFull(t: ^testing.Test) {
 		var srv = match listener.Accept() {
 			.Ok(s) => s
 			.Err(e) => {
-				_ = doneCh <- "accept failed: " + e
+				_ = doneCh <- "accept failed: " + e.ToString()
 				return
 			}
 		}
-		srv.SetReadTimeoutMs(10000)
+		srv.SetReadTimeout(time.Duration.FromMillis(10000))
 		MockSendPacket(srv, MockBuildNativeHandshake(), 0 as U8)
 		match MockReadOnePacket(srv) {
 			.Ok(_) => {}
@@ -2207,14 +2306,14 @@ fun TestStmtCacheEvictsOldestWhenFull(t: ^testing.Test) {
 fun TestStmtCacheEvictionCloseStmtFailureKeepsCacheConsistent(t: ^testing.Test) {
 	// When CloseStmt fails on the FIFO eviction path, GetOrPrepare must stop before
 	// preparing the new statement and leave cache/order consistent (no 65th PREPARE sent).
-	let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener failed: " + e)
+			t.Fail("listener failed: " + e.ToString())
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	let doneCh = Channel[String].New(1)
 	let prepares = box (0 as I64)
 	let closes = box (0 as I64)
@@ -2222,11 +2321,11 @@ fun TestStmtCacheEvictionCloseStmtFailureKeepsCacheConsistent(t: ^testing.Test) 
 		var srv = match listener.Accept() {
 			.Ok(s) => s
 			.Err(e) => {
-				_ = doneCh <- "accept failed: " + e
+				_ = doneCh <- "accept failed: " + e.ToString()
 				return
 			}
 		}
-		srv.SetReadTimeoutMs(10000)
+		srv.SetReadTimeout(time.Duration.FromMillis(10000))
 		MockSendPacket(srv, MockBuildNativeHandshake(), 0 as U8)
 		match MockReadOnePacket(srv) {
 			.Ok(_) => {}
@@ -2319,14 +2418,14 @@ fun TestStmtCacheEvictionCloseStmtFailureKeepsCacheConsistent(t: ^testing.Test) 
 fun TestPoolRecoversAfterClientSidePreparedError(t: ^testing.Test) {
 	// A client-side failure in the prepared-statement flow must discard the pooled
 	// connection (not cache or leak it) so the next pool operation reconnects cleanly.
-	let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener failed: " + e)
+			t.Fail("listener failed: " + e.ToString())
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	let doneCh = Channel[String].New(1)
 	_ = spawn {
 		var l = listener
@@ -2335,12 +2434,12 @@ fun TestPoolRecoversAfterClientSidePreparedError(t: ^testing.Test) {
 			var srv = match l.Accept() {
 				.Ok(s) => s
 				.Err(e) => {
-					_ = doneCh <- "accept failed: " + e
+					_ = doneCh <- "accept failed: " + e.ToString()
 					l.Close()
 					return
 				}
 			}
-			srv.SetReadTimeoutMs(5000)
+			srv.SetReadTimeout(time.Duration.FromMillis(5000))
 			MockSendPacket(srv, MockBuildNativeHandshake(), 0 as U8)
 			match MockReadOnePacket(srv) {
 				.Ok(_) => {}
@@ -2479,24 +2578,24 @@ fun TestP0CachingSha2RejectsPublicKeyRetrievalByDefault(t: ^testing.Test) {
 		.Err(e) => t.Fail("ParseDsn failed: " + e)
 	}
 
-	let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener failed: " + e)
+			t.Fail("listener failed: " + e.ToString())
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	let doneCh = Channel[String].New(1)
 	_ = spawn {
 		var srv = match listener.Accept() {
 			.Ok(s) => s
 			.Err(e) => {
-				_ = doneCh <- "accept failed: " + e
+				_ = doneCh <- "accept failed: " + e.ToString()
 				return
 			}
 		}
-		srv.SetReadTimeoutMs(5000)
+		srv.SetReadTimeout(time.Duration.FromMillis(5000))
 		MockSendPacket(srv, MockBuildCachingSha2Handshake(202 as U32), 0 as U8)
 		match MockReadOnePacket(srv) {
 			.Ok(_) => {}
@@ -2548,24 +2647,24 @@ fun TestP0CachingSha2RejectsPublicKeyRetrievalByDefault(t: ^testing.Test) {
 @Test
 fun TestP0CachingSha2ExplicitAllowPublicKeyRetrievalSucceeds(t: ^testing.Test) {
 	// ZD-1: explicit opt-in allows the plaintext RSA-OAEP full-auth flow to proceed.
-	let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener failed: " + e)
+			t.Fail("listener failed: " + e.ToString())
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	let doneCh = Channel[String].New(1)
 	_ = spawn {
 		var srv = match listener.Accept() {
 			.Ok(s) => s
 			.Err(e) => {
-				_ = doneCh <- "accept failed: " + e
+				_ = doneCh <- "accept failed: " + e.ToString()
 				return
 			}
 		}
-		srv.SetReadTimeoutMs(5000)
+		srv.SetReadTimeout(time.Duration.FromMillis(5000))
 		MockSendPacket(srv, MockBuildCachingSha2Handshake(303 as U32), 0 as U8)
 		match MockReadOnePacket(srv) {
 			.Ok(_) => {}
@@ -2641,6 +2740,559 @@ fun TestP0CachingSha2ExplicitAllowPublicKeyRetrievalSucceeds(t: ^testing.Test) {
 	conn.Close()
 	let srvResult = <-doneCh ?? ""
 	t.Equal(srvResult, "ok")
+}
+
+@Test
+fun TestMysqlConfigBackwardCompatibleLiteralAndTlsDefaults(t: ^testing.Test) {
+	// RW-3: old MysqlConfig struct literals (without the new TLS fields) must keep compiling
+	// and default to plaintext with secure TLS configuration.
+	let oldLiteral = MysqlConfig{
+		host: "127.0.0.1"
+		port: 3306
+		user: "root"
+		password: "pw"
+		database: "db"
+		charset: DEFAULT_CHARSET
+		timeoutMs: DEFAULT_TIMEOUT_MS
+		allowPublicKeyRetrieval: false
+	}
+	t.Assert(!oldLiteral.tlsEnabled, "old literal must default tlsEnabled=false")
+	t.Equal(oldLiteral.rootCaPem, "")
+	t.Equal(oldLiteral.serverName, "")
+	t.Assert(!oldLiteral.allowPublicKeyRetrieval, "ZD-1 default must stay false")
+
+	let defaultCfg = MysqlConfig.Default()
+	t.Assert(!defaultCfg.tlsEnabled, "Default must not enable TLS implicitly")
+	t.Equal(defaultCfg.rootCaPem, "")
+	t.Equal(defaultCfg.serverName, "")
+	let newCfg = MysqlConfig.New("localhost", 3306, "u", "p", "d")
+	t.Assert(!newCfg.tlsEnabled, "New must not enable TLS implicitly")
+	t.Equal(newCfg.rootCaPem, "")
+	t.Equal(newCfg.serverName, "")
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestLoopbackTlsEd25519HandshakeAndQuery(t: ^testing.Test) {
+	// RW-3: CLIENT_SSL TLS 1.3 upgrade with custom root CA (self-signed Ed25519), then
+	// a real MySQL handshake + text query over the encrypted transport.
+	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("SelfSignedEd25519 failed: " + e)
+			return
+		}
+	}
+	let certPem = tls.EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0])
+	let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listener failed: " + e.ToString())
+			return
+		}
+	}
+	let port = listener.Port() as I64
+	let doneCh = Channel[String].New(1)
+	let serverCfg = srvCfg
+	_ = spawn {
+		var srv = match listener.Accept() {
+			.Ok(s) => s
+			.Err(e) => {
+				_ = doneCh <- "accept failed: " + e.ToString()
+				return
+			}
+		}
+		srv.SetReadTimeout(time.Duration.FromMillis(5000))
+		MockSendPacket(srv, MockBuildTlsHandshake(0 as U32), 0 as U8)
+		let sslReq = match MockReadOnePacket(srv) {
+			.Ok(p) => p
+			.Err(e) => {
+				srv.Close()
+				_ = doneCh <- "ssl request read failed: " + e
+				return
+			}
+		}
+		if sslReq.Len() != 32 {
+			srv.Close()
+			_ = doneCh <- "expected 32-byte SSLRequest, got " + I64ToString(sslReq.Len())
+			return
+		}
+		let caps = sslReq[0] as U32 | sslReq[1] as U32 << 8 | sslReq[2] as U32 << 16 | sslReq[3] as U32 << 24
+		if caps & CLIENT_SSL == 0 as U32 {
+			srv.Close()
+			_ = doneCh <- "SSLRequest missing CLIENT_SSL capability"
+			return
+		}
+		var secure = match tls.TlsServer.Accept(srv, serverCfg) {
+			.Ok(s) => s
+			.Err(e) => {
+				srv.Close()
+				_ = doneCh <- "tls accept failed: " + e
+				return
+			}
+		}
+		match MockReadOnePacketTls(var secure) {
+			.Ok(hsResp) => {
+				if hsResp.Len() == 0 {
+					secure.Close()
+					_ = doneCh <- "empty HandshakeResponse41"
+					return
+				}
+			}
+			.Err(e) => {
+				secure.Close()
+				_ = doneCh <- "tls handshake response read failed: " + e
+				return
+			}
+		}
+		MockSendPacketTls(var secure, MockOkPacket(SERVER_STATUS_AUTOCOMMIT), 3 as U8)
+		for {
+			let cmdPkt = match MockReadOnePacketTls(var secure) {
+				.Ok(p) => p
+				.Err(_) => break
+			}
+			if cmdPkt.Len() == 0 { break }
+			let cmd = cmdPkt[0]
+			if cmd == COM_QUIT { break }
+			if cmd == COM_PING {
+				MockSendPacketTls(var secure, MockOkPacket(SERVER_STATUS_AUTOCOMMIT), 1 as U8)
+			} else if cmd == COM_QUERY {
+				MockSendPacketTls(var secure, [2 as U8], 1 as U8)
+				MockSendPacketTls(var secure, BuildMockColDef("id", MYSQL_TYPE_LONGLONG, 63 as U16, 0 as U16), 2 as U8)
+				MockSendPacketTls(var secure, BuildMockColDef("name", MYSQL_TYPE_VAR_STRING, 45 as U16, 0 as U16), 3 as U8)
+				let rowPkt: List[U8] = []
+				WriteLenEncString(rowPkt, "777")
+				WriteLenEncString(rowPkt, "lin-tls")
+				MockSendPacketTls(var secure, rowPkt, 4 as U8)
+				MockSendPacketTls(var secure, [0xFE as U8, 0 as U8, 0 as U8, 2 as U8, 0 as U8, 0 as U8, 0 as U8], 5 as U8)
+			}
+		}
+		secure.Close()
+		var l = listener
+		l.Close()
+		_ = doneCh <- "ok"
+	}
+
+	var cfg = MysqlConfig.New("127.0.0.1", port, "tester", "pw", "db")
+	cfg.tlsEnabled = true
+	cfg.rootCaPem = certPem
+	cfg.serverName = "localhost"
+	var conn = match MysqlConn.Connect(cfg) {
+		.Ok(c) => c
+		.Err(err) => {
+			var l = listener
+			l.Close()
+			_ = <-doneCh ?? ""
+			t.Fail("TLS connect failed: " + err.ToString())
+			return
+		}
+	}
+	match conn.Query("SELECT id, name FROM t") {
+		.Ok(qr) => {
+			t.Equal(qr.rows.Len(), 1)
+			if qr.rows.Len() > 0 {
+				match qr.rows[0].GetStringByName("name") {
+					.Ok(s) => t.Equal(s, "lin-tls")
+					.Err(e) => t.Fail(e)
+				}
+			}
+		}
+		.Err(err) => t.Fail("TLS Query failed: " + err.ToString())
+	}
+	if let .Err(err) = conn.Ping() {
+		t.Fail("TLS Ping failed: " + err.ToString())
+	}
+	conn.Close()
+	let res = <-doneCh ?? ""
+	t.Equal(res, "ok")
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestTlsRejectsUntrustedCertificate(t: ^testing.Test) {
+	// A self-signed server certificate not present in the configured root CA must be rejected.
+	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("SelfSignedEd25519 failed: " + e)
+			return
+		}
+	}
+	var otherCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("SelfSignedEd25519 other failed: " + e)
+			return
+		}
+	}
+	let otherCaPem = tls.EncodePemBlock("CERTIFICATE", otherCfg.certChainDer[0])
+	let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listener failed: " + e.ToString())
+			return
+		}
+	}
+	let port = listener.Port() as I64
+	let doneCh = Channel[String].New(1)
+	let serverCfg = srvCfg
+	_ = spawn {
+		var srv = match listener.Accept() {
+			.Ok(s) => s
+			.Err(_) => {
+				_ = doneCh <- "accept failed"
+				return
+			}
+		}
+		srv.SetReadTimeout(time.Duration.FromMillis(5000))
+		MockSendPacket(srv, MockBuildTlsHandshake(0 as U32), 0 as U8)
+		_ = MockReadOnePacket(srv)
+		let outcome = match tls.TlsServer.Accept(srv, serverCfg) {
+			.Ok(s) => {
+				var accepted = s
+				accepted.Close()
+				"unexpected handshake success"
+			}
+			.Err(_) => "rejected"
+		}
+		var l = listener
+		l.Close()
+		_ = doneCh <- outcome
+	}
+
+	var cfg = MysqlConfig.New("127.0.0.1", port, "tester", "pw", "db")
+	cfg.tlsEnabled = true
+	cfg.rootCaPem = otherCaPem
+	cfg.serverName = "localhost"
+	match MysqlConn.Connect(cfg) {
+		.Ok(c) => {
+			var conn = c
+			conn.Close()
+			t.Fail("expected untrusted server certificate to be rejected")
+		}
+		.Err(err) => {
+			t.Assert(!err.IsServerError(), "expected client-side TLS error")
+			t.Assert(err.message.Contains("tls handshake failed"), "expected TLS handshake failure, got: " + err.message)
+			t.Assert(err.message.Contains("certificate") || err.message.Contains("unknown authority"), "expected certificate error, got: " + err.message)
+		}
+	}
+	let res = <-doneCh ?? ""
+	t.Equal(res, "rejected")
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestTlsRejectsHostnameMismatch(t: ^testing.Test) {
+	// Valid root CA but a mismatched serverName must be rejected (no cleartext fallback).
+	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("SelfSignedEd25519 failed: " + e)
+			return
+		}
+	}
+	let certPem = tls.EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0])
+	let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listener failed: " + e.ToString())
+			return
+		}
+	}
+	let port = listener.Port() as I64
+	let doneCh = Channel[String].New(1)
+	let serverCfg = srvCfg
+	_ = spawn {
+		var srv = match listener.Accept() {
+			.Ok(s) => s
+			.Err(_) => {
+				_ = doneCh <- "accept failed"
+				return
+			}
+		}
+		srv.SetReadTimeout(time.Duration.FromMillis(5000))
+		MockSendPacket(srv, MockBuildTlsHandshake(0 as U32), 0 as U8)
+		_ = MockReadOnePacket(srv)
+		let outcome = match tls.TlsServer.Accept(srv, serverCfg) {
+			.Ok(s) => {
+				var accepted = s
+				accepted.Close()
+				"unexpected handshake success"
+			}
+			.Err(_) => "rejected"
+		}
+		var l = listener
+		l.Close()
+		_ = doneCh <- outcome
+	}
+
+	var cfg = MysqlConfig.New("127.0.0.1", port, "tester", "pw", "db")
+	cfg.tlsEnabled = true
+	cfg.rootCaPem = certPem
+	cfg.serverName = "wrong.example"
+	match MysqlConn.Connect(cfg) {
+		.Ok(c) => {
+			var conn = c
+			conn.Close()
+			t.Fail("expected hostname mismatch to be rejected")
+		}
+		.Err(err) => {
+			t.Assert(!err.IsServerError(), "expected client-side TLS error")
+			t.Assert(err.message.Contains("tls handshake failed"), "expected TLS handshake failure, got: " + err.message)
+			t.Assert(err.message.Contains("hostname"), "expected hostname mismatch error, got: " + err.message)
+		}
+	}
+	let res = <-doneCh ?? ""
+	t.Equal(res, "rejected")
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestTlsRefusesServerWithoutClientSslNoDowngrade(t: ^testing.Test) {
+	// Server does not advertise CLIENT_SSL: client requires TLS, so it must fail locally
+	// and never send a plaintext HandshakeResponse41.
+	let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listener failed: " + e.ToString())
+			return
+		}
+	}
+	let port = listener.Port() as I64
+	let doneCh = Channel[String].New(1)
+	_ = spawn {
+		var srv = match listener.Accept() {
+			.Ok(s) => s
+			.Err(_) => {
+				_ = doneCh <- "accept failed"
+				return
+			}
+		}
+		srv.SetReadTimeout(time.Duration.FromMillis(5000))
+		MockSendPacket(srv, MockBuildTlsHandshakeNoSsl(0 as U32), 0 as U8)
+		let outcome = match MockReadOnePacket(srv) {
+			.Ok(_) => "unexpected client packet"
+			.Err(_) => "no-downgrade"
+		}
+		srv.Close()
+		var l = listener
+		l.Close()
+		_ = doneCh <- outcome
+	}
+
+	var cfg = MysqlConfig.New("127.0.0.1", port, "tester", "pw", "db")
+	cfg.tlsEnabled = true
+	cfg.serverName = "localhost"
+	match MysqlConn.Connect(cfg) {
+		.Ok(c) => {
+			var conn = c
+			conn.Close()
+			t.Fail("expected TLS connection to fail when server lacks CLIENT_SSL")
+		}
+		.Err(err) => {
+			t.Assert(!err.IsServerError(), "expected client-side error")
+			t.Assert(err.message.Contains("CLIENT_SSL"), "error must mention CLIENT_SSL, got: " + err.message)
+			t.Assert(err.message.Contains("downgrade"), "error must mention downgrade refusal, got: " + err.message)
+		}
+	}
+	let res = <-doneCh ?? ""
+	t.Equal(res, "no-downgrade")
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestLoopbackIpv6HandshakeAndQuery(t: ^testing.Test) {
+	// std.net v2 IPv6 addressing: connect to [::1] using a bare "::1" host.
+	let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV6(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("IPv6 listener failed: " + e.ToString())
+			return
+		}
+	}
+	let port = listener.Port() as I64
+	let doneCh = Channel[String].New(1)
+	_ = spawn {
+		var srv = match listener.Accept() {
+			.Ok(s) => s
+			.Err(e) => {
+				_ = doneCh <- "accept failed: " + e.ToString()
+				return
+			}
+		}
+		srv.SetReadTimeout(time.Duration.FromMillis(5000))
+		MockSendPacket(srv, MockBuildNativeHandshake(), 0 as U8)
+		match MockReadOnePacket(srv) {
+			.Ok(_) => {}
+			.Err(e) => {
+				srv.Close()
+				_ = doneCh <- e
+				return
+			}
+		}
+		MockSendPacket(srv, MockOkPacket(SERVER_STATUS_AUTOCOMMIT), 2 as U8)
+		for {
+			let cmdPkt = match MockReadOnePacket(srv) {
+				.Ok(p) => p
+				.Err(_) => break
+			}
+			if cmdPkt.Len() == 0 { break }
+			let cmd = cmdPkt[0]
+			if cmd == COM_QUIT { break }
+			if cmd == COM_QUERY {
+				MockSendPacket(srv, [1 as U8], 1 as U8)
+				MockSendPacket(srv, BuildMockColDef("v6", MYSQL_TYPE_VAR_STRING, 45 as U16, 0 as U16), 2 as U8)
+				let rowPkt: List[U8] = []
+				WriteLenEncString(rowPkt, "ipv6-ok")
+				MockSendPacket(srv, rowPkt, 3 as U8)
+				MockSendPacket(srv, MockEofOkPacket(SERVER_STATUS_AUTOCOMMIT), 4 as U8)
+			}
+		}
+		srv.Close()
+		var l = listener
+		l.Close()
+		_ = doneCh <- "ok"
+	}
+
+	let cfg = MysqlConfig.New("::1", port, "tester", "pw", "db")
+	var conn = match MysqlConn.Connect(cfg) {
+		.Ok(c) => c
+		.Err(err) => {
+			var l = listener
+			l.Close()
+			_ = <-doneCh ?? ""
+			t.Fail("IPv6 Connect failed: " + err.ToString())
+			return
+		}
+	}
+	match conn.Query("SELECT v6") {
+		.Ok(qr) => {
+			t.Equal(qr.rows.Len(), 1)
+			if qr.rows.Len() > 0 {
+				match qr.rows[0].GetString(0) {
+					.Ok(s) => t.Equal(s, "ipv6-ok")
+					.Err(e) => t.Fail(e)
+				}
+			}
+		}
+		.Err(err) => t.Fail("IPv6 Query failed: " + err.ToString())
+	}
+	conn.Close()
+	let res = <-doneCh ?? ""
+	t.Equal(res, "ok")
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestLoopbackTlsCachingSha2FullAuthUsesSecureChannel(t: ^testing.Test) {
+	// Over TLS 1.3 caching_sha2_password full-auth sends the NUL-terminated password on the
+	// encrypted channel (no RSA public key retrieval), while ZD-1 default stays false.
+	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("SelfSignedEd25519 failed: " + e)
+			return
+		}
+	}
+	let certPem = tls.EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0])
+	let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listener failed: " + e.ToString())
+			return
+		}
+	}
+	let port = listener.Port() as I64
+	let doneCh = Channel[String].New(1)
+	let serverCfg = srvCfg
+	_ = spawn {
+		var srv = match listener.Accept() {
+			.Ok(s) => s
+			.Err(e) => {
+				_ = doneCh <- "accept failed: " + e.ToString()
+				return
+			}
+		}
+		srv.SetReadTimeout(time.Duration.FromMillis(5000))
+		let hs = MockBuildCachingSha2Handshake(404 as U32)
+		let capsLow = hs[25] as U32 | hs[26] as U32 << 8
+		let patched = capsLow | CLIENT_SSL & 0xFFFF as U32
+		hs[25] = (patched & 0xFF as U32) as U8
+		hs[26] = (patched >> 8 as U32 & 0xFF as U32) as U8
+		MockSendPacket(srv, hs, 0 as U8)
+		match MockReadOnePacket(srv) {
+			.Ok(_) => {}
+			.Err(e) => {
+				srv.Close()
+				_ = doneCh <- e
+				return
+			}
+		}
+		var secure = match tls.TlsServer.Accept(srv, serverCfg) {
+			.Ok(s) => s
+			.Err(e) => {
+				srv.Close()
+				_ = doneCh <- "tls accept failed: " + e
+				return
+			}
+		}
+		match MockReadOnePacketTls(var secure) {
+			.Ok(_) => {}
+			.Err(e) => {
+				secure.Close()
+				_ = doneCh <- "handshake response read failed: " + e
+				return
+			}
+		}
+		MockSendPacketTls(var secure, [0x01 as U8, CACHING_SHA2_PERFORM_FULL_AUTH], 3 as U8)
+		let outcome = match MockReadOnePacketTls(var secure) {
+			.Ok(pw) => {
+				let expected: List[U8] = []
+				expected.AppendSlice("pw".Bytes())
+				expected.Push(0 as U8)
+				if HexEncodeBytes(pw) != HexEncodeBytes(expected) {
+					"unexpected full-auth payload"
+				} else {
+					"ok"
+				}
+			}
+			.Err(e) => "read failed: " + e
+		}
+		if outcome == "ok" {
+			MockSendPacketTls(var secure, MockOkPacket(SERVER_STATUS_AUTOCOMMIT), 5 as U8)
+			for {
+				let cmdPkt = match MockReadOnePacketTls(var secure) {
+					.Ok(p) => p
+					.Err(_) => break
+				}
+				if cmdPkt.Len() == 0 || cmdPkt[0] == COM_QUIT { break }
+			}
+		}
+		secure.Close()
+		var l = listener
+		l.Close()
+		_ = doneCh <- outcome
+	}
+
+	var cfg = MysqlConfig.New("127.0.0.1", port, "tester", "pw", "db")
+	t.Assert(!cfg.allowPublicKeyRetrieval, "ZD-1 default must remain false")
+	cfg.tlsEnabled = true
+	cfg.rootCaPem = certPem
+	cfg.serverName = "localhost"
+	var conn = match MysqlConn.Connect(cfg) {
+		.Ok(c) => c
+		.Err(err) => {
+			var l = listener
+			l.Close()
+			_ = <-doneCh ?? ""
+			t.Fail("TLS caching_sha2 connect failed: " + err.ToString())
+			return
+		}
+	}
+	t.Equal(conn.ConnectionId(), 404 as U32)
+	conn.Close()
+	let res = <-doneCh ?? ""
+	t.Equal(res, "ok")
 }
 
 @Test

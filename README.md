@@ -1,12 +1,13 @@
 # mysql
 
-Pure-Lin MySQL wire protocol client (v10 / 4.1+ / 8.0 / 8.4) with `mysql_native_password`, `caching_sha2_password` (both fast-auth and pure-Lin RSA-OAEP-SHA1 full-auth over plaintext TCP), binary prepared statements, transactions, and connection pooling for the [Lin](https://github.com/linlang-dev/lin) programming language.
+Pure-Lin MySQL wire protocol client (v10 / 4.1+ / 8.0 / 8.4) with a unified `Plain | Tls` transport (`CLIENT_SSL` TLS 1.3), `mysql_native_password`, `caching_sha2_password` (fast-auth and pure-Lin RSA-OAEP-SHA1 full-auth), binary prepared statements, transactions, and connection pooling for the [Lin](https://github.com/linlang-dev/lin) programming language.
 
 ## Features
 
-- **Zero dependencies & 100% `[pure]`**: No C bindings, no `std.ffi`, no `@Extern`/`@Link`. Target-independent wire codec and cryptography (`src/protocol.lin`, `src/auth.lin`) with networked client and pool guarded by `@file:When(BuildTarget.HAS_NET)`.
+- **100% `[pure]` with pure-Lin TLS 1.3**: No C bindings, no `std.ffi`, no `@Extern`/`@Link`. Only pure-Lin dependency is `lin-community/tls`. Target-independent wire codec and cryptography (`src/protocol.lin`, `src/auth.lin`) with networked client and pool guarded by `@file:When(BuildTarget.HAS_NET)`.
+- **Unified `Plain | Tls` transport (`CLIENT_SSL`)**: `MysqlConfig.tlsEnabled = true` negotiates MySQL `CLIENT_SSL` (SSLRequest + TLS 1.3 handshake) over `std.net` v2 zero-copy sockets and IPv4/IPv6. Server certificates and hostnames are verified by default; optional `rootCaPem` enables private CAs and `serverName` overrides SNI/hostname verification. TLS failures never downgrade to plaintext.
 - **Stock MySQL 8.0 / 8.4 Authentication**:
-  - `caching_sha2_password`: SHA-256 fast-auth (`0x03`) **and** full-auth (`0x04`) requesting the server RSA public key (`0x02`) + pure-Lin ASN.1 DER SPKI/PKCS#1 PEM parser + arbitrary-precision `BigUint` modular exponentiation + RFC 8017 RSAES-OAEP-SHA1 encryption. Connects directly to stock MySQL 8.4 without disabling auth or requiring TLS.
+  - `caching_sha2_password`: SHA-256 fast-auth (`0x03`) **and** full-auth (`0x04`). Over TLS 1.3 the NUL-terminated password is sent on the encrypted channel; over plaintext TCP the client requests the server RSA public key (`0x02`) only when `allowPublicKeyRetrieval=true` (default `false`) and uses a pure-Lin ASN.1 DER SPKI/PKCS#1 PEM parser + arbitrary-precision `BigUint` modular exponentiation + RFC 8017 RSAES-OAEP-SHA1 encryption. Connects directly to stock MySQL 8.4.
   - `mysql_native_password`: Pure-Lin FIPS 180-4 SHA-1 scramble (`SHA1(pw) XOR SHA1(nonce || SHA1(SHA1(pw)))`).
   - `AuthSwitchRequest` (`0xFE`) and `mysql_clear_password` handling.
 - **Complete Wire Protocol Codec**:
@@ -14,7 +15,7 @@ Pure-Lin MySQL wire protocol client (v10 / 4.1+ / 8.0 / 8.4) with `mysql_native_
   - Length-encoded integers (`lenenc_int`) and strings (`lenenc_str`), `InitialHandshakeV10`, `HandshakeResponse41`, `OK_Packet`, `ERR_Packet` (code + SQLSTATE), `EOF_Packet`, `ColumnDefinition41`.
   - Both **Text Protocol** (`COM_QUERY`) and **Binary Protocol** (`COM_STMT_PREPARE` / `COM_STMT_EXECUTE` / `COM_STMT_CLOSE`, 2-bit-offset NULL bitmap, typed integers, floats, temporals, strings, and raw binary BLOBs).
 - **High-Level Client & Pool**:
-  - `ParseDsn("mysql://user:pass@host:3306/db?charset=utf8mb4&timeout=5000")`.
+  - `ParseDsn("mysql://user:pass@host:3306/db?charset=utf8mb4&timeout=5000&allowPublicKeyRetrieval=false")` (IPv6 literals such as `mysql://[::1]:3306/db` supported).
   - `MysqlConn`: `Connect`, `ConnectDsn`, `Ping`, `Exec`, `Query`, `Prepare`, `ExecuteStmt`, `QueryStmt`, `CloseStmt`, `ExecParams`, `QueryParams`, `Begin`, `Commit`, `Rollback`, `Close`.
   - Typed `MysqlValue` (`Null`, `Bool`, `Int`, `Uint`, `Float`, `Text`, `Bytes`) and `MysqlRow` getters (`GetString`, `GetI64`, `GetU64`, `GetF64`, `GetBool`, `GetBytes`, `IsNull`, plus `*ByName` variants).
   - `MysqlPool`: reusable connection pool with automatic health check (`Ping`) on checkout.
@@ -23,7 +24,7 @@ Pure-Lin MySQL wire protocol client (v10 / 4.1+ / 8.0 / 8.4) with `mysql_native_
 
 ```toml
 [dependencies]
-"lin-community/mysql" = "0.1.0"
+"lin-community/mysql" = "0.1.5"
 ```
 
 ```bash
@@ -78,7 +79,32 @@ pub fun Main() -> I64 {
 }
 ```
 
+### TLS 1.3 Connection
+
+```lin
+import mysql
+
+pub fun ConnectOverTls(caPem: String) -> I64 {
+	var cfg = mysql.MysqlConfig.New("db.example.com", 3306, "app", "secret", "appdb")
+	cfg.tlsEnabled = true
+	cfg.rootCaPem = caPem      // empty uses the system trust store
+	cfg.serverName = ""        // empty defaults to cfg.host
+	var conn = match mysql.MysqlConn.Connect(cfg) {
+		.Ok(c) => c
+		.Err(err) => {
+			Println("TLS connect error: " + err.ToString())
+			return 1
+		}
+	}
+	_ = conn.Ping()
+	conn.Close()
+	0
+}
+```
+
 ### Connection Pooling
+
+
 
 ```lin
 import mysql
@@ -112,9 +138,9 @@ docker stop mysql-it
 
 ## Security Notes & Known Limitations
 
-- **Plaintext TCP only**: `std.net.TcpStream` does not perform TLS, so `CLIENT_SSL` is not negotiated. Do not send credentials over untrusted networks without an external TLS tunnel/proxy.
-- **`mysql_clear_password`**: Rejected over plaintext connections (the plugin sends the password in cleartext). Use `caching_sha2_password` or `mysql_native_password`.
-- **RSA public key trust (`caching_sha2_password` full-auth)**: Over a plaintext TCP connection the client requests the server's RSA public key and encrypts the password with RSA-OAEP-SHA1. Because the public key is supplied by the server without certificate verification, an active man-in-the-middle can substitute its own key. This matches stock MySQL client behavior without TLS; use TLS termination/proxy for sensitive deployments.
+- **TLS vs plaintext**: Plaintext TCP (`tlsEnabled = false`, the default for backward compatibility) sends credentials without transport encryption. Enable `tlsEnabled = true` for production or untrusted networks. TLS uses `lin-community/tls` (TLS 1.3) with certificate and hostname verification always on; invalid certificates, hostname mismatches, or servers that omit `CLIENT_SSL` are rejected with no plaintext fallback.
+- **`mysql_clear_password`**: Rejected by this client (the plugin sends the password in cleartext). Use `caching_sha2_password` or `mysql_native_password`; with `tlsEnabled = true`, `caching_sha2_password` full-auth sends the password only inside the encrypted TLS 1.3 channel.
+- **RSA public key trust (`caching_sha2_password` full-auth over plaintext)**: Defaults to refusing server RSA public-key retrieval (`allowPublicKeyRetrieval = false`, configurable via config or `?allowPublicKeyRetrieval=true|false` in the DSN). Over plaintext TCP, enabling retrieval encrypts the password with RSA-OAEP-SHA1 using a key supplied by the server without certificate verification, so an active man-in-the-middle can substitute its own key; prefer TLS.
 - **Pool limits**: `MysqlPool.New(cfg, maxIdle)` keeps its existing signature (using `maxOpen = maxIdle`, or `4` when `maxIdle <= 0`). Use `MysqlPool.NewWithLimits(cfg, maxOpen, maxIdle)` or `MysqlPool.FromDsnWithLimits(dsn, maxOpen, maxIdle)` for explicit `maxOpen` caps. Pooled connections are thread-safe, duplicate `Release` calls are ignored, and uncommitted transactions are automatically rolled back before a connection is cached.
 
 ## License
