@@ -10,6 +10,7 @@
 
 import std.net
 import std.rand
+import std.time
 
 const RX_RECV_CHUNK_SIZE: I64 = 16384
 const RX_COMPACT_THRESHOLD: I64 = 4096
@@ -191,21 +192,31 @@ def MysqlConn {
 		if dialHost.Len() == 0 {
 			return .Err(MysqlError.Client("mysql: host must not be empty"))
 		}
-		if !IsIpLiteral(dialHost) {
-			match net.ResolveHost(dialHost) {
-				.Ok(ip) => {
-					dialHost = ip
-				}
-				.Err(e) => return .Err(MysqlError.Client("mysql: DNS resolve failed for '" + dialHost + "': " + e))
-			}
+		if cfg.port < 0 || cfg.port > 65535 {
+			return .Err(MysqlError.Client("mysql: invalid port " + I64ToString(cfg.port)))
 		}
-		var stream = match net.TcpStream.Connect(dialHost, cfg.port) {
+		let dialAddr = if IsIpLiteral(dialHost) {
+			match net.SocketAddr.FromHostPort(dialHost, cfg.port as U16) {
+				.Some(a) => a
+				.None => return .Err(MysqlError.Client("mysql: invalid IP literal '" + dialHost + "'"))
+			}
+		} else {
+			let ips = match net.Resolve(dialHost) {
+				.Ok(list) => list
+				.Err(e) => return .Err(MysqlError.Client("mysql: DNS resolve failed for '" + dialHost + "': " + e.ToString()))
+			}
+			if ips.Len() == 0 {
+				return .Err(MysqlError.Client("mysql: DNS resolve failed for '" + dialHost + "'"))
+			}
+			net.SocketAddr.New(ips[0], cfg.port as U16)
+		}
+		var stream = match net.TcpStream.Connect(dialAddr) {
 			.Ok(s) => s
-			.Err(e) => return .Err(MysqlError.Client("mysql: connect failed: " + e))
+			.Err(e) => return .Err(MysqlError.Client("mysql: connect failed: " + e.ToString()))
 		}
 		if cfg.timeoutMs > 0 {
-			stream.SetReadTimeoutMs(cfg.timeoutMs)
-			stream.SetWriteTimeoutMs(cfg.timeoutMs)
+			stream.SetReadTimeout(time.Duration.FromMillis(cfg.timeoutMs))
+			stream.SetWriteTimeout(time.Duration.FromMillis(cfg.timeoutMs))
 		}
 
 		let emptyBuf: List[U8] = []
@@ -495,17 +506,17 @@ def MysqlConn {
 	// --- Internal Wire Transport & Handshake ---
 
 	fun SendAllRaw(self, data: List[U8]) -> Unit ! MysqlError {
-		let wire = BytesToString(data)
+		var s = self.stream
 		var off: I64 = 0
-		for off < wire.Len() {
-			match self.stream.Send(wire.Slice(off, wire.Len())) {
+		for off < data.Len() {
+			match s.Write(data[off..data.Len()]) {
 				.Ok(sent) => {
 					if sent <= 0 {
 						return .Err(MysqlError.Client("mysql: tcp connection closed during send"))
 					}
 					off += sent
 				}
-				.Err(e) => return .Err(MysqlError.Client("mysql: tcp send error: " + e))
+				.Err(e) => return .Err(MysqlError.Client("mysql: tcp send error: " + e.ToString()))
 			}
 		}
 		.Ok(.())
@@ -536,14 +547,13 @@ def MysqlConn {
 					self.rxPos = 0
 				}
 			}
-			match self.stream.Recv(RX_RECV_CHUNK_SIZE) {
-				.Ok(chunk) => {
-					if chunk.Len() == 0 {
+			match self.stream.Read(self.rxBuf, RX_RECV_CHUNK_SIZE) {
+				.Ok(got) => {
+					if got == 0 {
 						return .Err(MysqlError.Client("mysql: unexpected EOF from server"))
 					}
-					AppendStringBytes(self.rxBuf, chunk)
 				}
-				.Err(e) => return .Err(MysqlError.Client("mysql: tcp recv error: " + e))
+				.Err(e) => return .Err(MysqlError.Client("mysql: tcp recv error: " + e.ToString()))
 			}
 		}
 		// Fast path: exact full-buffer consumption returns the buffer without copying.

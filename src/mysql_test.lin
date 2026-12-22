@@ -3,6 +3,7 @@
 import std.net
 import std.os
 import std.testing
+import std.time
 
 fun MakeByteRange(start: I64, count: I64) -> List[U8] {
 	let out: List[U8] = []
@@ -626,55 +627,53 @@ fun TestParseDsn(t: ^testing.Test) {
 }
 
 fun MockReadOnePacket(stream: net.TcpStream) -> List[U8] ! String {
+	var s = stream
 	let buf: List[U8] = []
 	for buf.Len() < 4 {
-		let chunk = try stream.Recv(4096)
-		if chunk.Len() == 0 { return .Err("mock: EOF reading header") }
-		var i: I64 = 0
-		for i < chunk.Len() {
-			buf.Push(chunk.ByteAt(i))
-			i += 1
+		let got = match s.Read(buf, 4096) {
+			.Ok(n) => n
+			.Err(e) => return .Err(e.ToString())
 		}
+		if got == 0 { return .Err("mock: EOF reading header") }
 	}
 	let need = 4 + buf[0] as I64 + (buf[1] as I64 << 8) + (buf[2] as I64 << 16)
 	for buf.Len() < need {
-		let chunk = try stream.Recv(4096)
-		if chunk.Len() == 0 { return .Err("mock: EOF reading payload") }
-		var i: I64 = 0
-		for i < chunk.Len() {
-			buf.Push(chunk.ByteAt(i))
-			i += 1
+		let got = match s.Read(buf, 4096) {
+			.Ok(n) => n
+			.Err(e) => return .Err(e.ToString())
 		}
+		if got == 0 { return .Err("mock: EOF reading payload") }
 	}
 	.Ok(SliceBytes(buf, 4, need))
 }
 
 fun MockSendPacket(stream: net.TcpStream, payload: List[U8], seq: U8) {
+	var s = stream
 	let framed = EncodePacket(payload, seq)
-	_ = stream.Send(BytesToString(framed))
+	_ = s.Write(framed.AsSlice())
 }
 
 @Test
 fun TestLoopbackMockServerHandshakeAndQuery(t: ^testing.Test) {
-	let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("TcpListener.Listen failed: " + e)
+			t.Fail("TcpListener.Listen failed: " + e.ToString())
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 
 	let doneCh = Channel[String].New(1)
 	_ = spawn {
 		var srv = match listener.Accept() {
 			.Ok(s) => s
 			.Err(e) => {
-				_ = doneCh <- "accept failed: " + e
+				_ = doneCh <- "accept failed: " + e.ToString()
 				return
 			}
 		}
-		srv.SetReadTimeoutMs(5000)
+		srv.SetReadTimeout(time.Duration.FromMillis(5000))
 
 		// 1. Send InitialHandshakeV10 advertising caching_sha2_password
 		let hs: List[U8] = [10 as U8]
@@ -1092,20 +1091,20 @@ fun MockEofOkPacket(statusFlags: U16) -> List[U8] {
 @Test
 fun TestP0OutOfOrderSequenceRejected(t: ^testing.Test) {
 	// MY-8: RecvPayload must reject non-contiguous packet sequence numbers.
-	let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener failed: " + e)
+			t.Fail("listener failed: " + e.ToString())
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	let doneCh = Channel[String].New(1)
 	_ = spawn {
 		var srv = match listener.Accept() {
 			.Ok(s) => s
 			.Err(e) => {
-				_ = doneCh <- "accept failed: " + e
+				_ = doneCh <- "accept failed: " + e.ToString()
 				return
 			}
 		}
@@ -1133,24 +1132,24 @@ fun TestP0OutOfOrderSequenceRejected(t: ^testing.Test) {
 @Test
 fun TestP1RecvPayloadMultiPacketWithinLimit(t: ^testing.Test) {
 	// MF-2: a large multi-packet response below the cumulative limit reassembles normally.
-	let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener failed: " + e)
+			t.Fail("listener failed: " + e.ToString())
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	let doneCh = Channel[String].New(1)
 	_ = spawn {
 		var srv = match listener.Accept() {
 			.Ok(s) => s
 			.Err(e) => {
-				_ = doneCh <- "accept failed: " + e
+				_ = doneCh <- "accept failed: " + e.ToString()
 				return
 			}
 		}
-		srv.SetReadTimeoutMs(5000)
+		srv.SetReadTimeout(time.Duration.FromMillis(5000))
 		MockSendPacket(srv, MockBuildNativeHandshake(), 0 as U8)
 		match MockReadOnePacket(srv) {
 			.Ok(_) => {}
@@ -1200,24 +1199,24 @@ fun TestP1RecvPayloadMultiPacketWithinLimit(t: ^testing.Test) {
 fun TestP1RecvPayloadOverLimitRejectedAndCloses(t: ^testing.Test) {
 	// MF-2: exceeding the cumulative payload limit must abort before reading/appending more
 	// and mark the connection unusable.
-	let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener failed: " + e)
+			t.Fail("listener failed: " + e.ToString())
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	let doneCh = Channel[String].New(1)
 	_ = spawn {
 		var srv = match listener.Accept() {
 			.Ok(s) => s
 			.Err(e) => {
-				_ = doneCh <- "accept failed: " + e
+				_ = doneCh <- "accept failed: " + e.ToString()
 				return
 			}
 		}
-		srv.SetReadTimeoutMs(5000)
+		srv.SetReadTimeout(time.Duration.FromMillis(5000))
 		MockSendPacket(srv, MockBuildNativeHandshake(), 0 as U8)
 		match MockReadOnePacket(srv) {
 			.Ok(_) => {}
@@ -1237,7 +1236,7 @@ fun TestP1RecvPayloadOverLimitRejectedAndCloses(t: ^testing.Test) {
 		MockSendPacket(srv, MakeByteRange(0xA0, 64), 5 as U8)
 		MockSendPacket(srv, MakeByteRange(0xE0, 64), 6 as U8)
 		let overflowHdr: List[U8] = [64 as U8, 0 as U8, 0 as U8, 7 as U8]
-		_ = srv.Send(BytesToString(overflowHdr))
+		_ = srv.Write(overflowHdr.AsSlice())
 		srv.Close()
 		var l = listener
 		l.Close()
@@ -1267,24 +1266,24 @@ fun TestP1RecvPayloadOverLimitRejectedAndCloses(t: ^testing.Test) {
 @Test
 fun TestP0MultiResultSetDrainsCompletely(t: ^testing.Test) {
 	// MY-1: after draining a multi-result-set response, subsequent commands stay synchronized.
-	let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener failed: " + e)
+			t.Fail("listener failed: " + e.ToString())
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	let doneCh = Channel[String].New(1)
 	_ = spawn {
 		var srv = match listener.Accept() {
 			.Ok(s) => s
 			.Err(e) => {
-				_ = doneCh <- "accept failed: " + e
+				_ = doneCh <- "accept failed: " + e.ToString()
 				return
 			}
 		}
-		srv.SetReadTimeoutMs(5000)
+		srv.SetReadTimeout(time.Duration.FromMillis(5000))
 		MockSendPacket(srv, MockBuildNativeHandshake(), 0 as U8)
 		match MockReadOnePacket(srv) {
 			.Ok(_) => {}
@@ -1359,25 +1358,25 @@ fun TestP0MultiResultSetDrainsCompletely(t: ^testing.Test) {
 @Test
 fun TestP0PoolRollbackOnTransactionServerError(t: ^testing.Test) {
 	// MY-2: pooled connection returned after an in-transaction server error must be rolled back first.
-	let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener failed: " + e)
+			t.Fail("listener failed: " + e.ToString())
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	let doneCh = Channel[String].New(1)
 	let rollbackCh = Channel[Bool].New(1)
 	_ = spawn {
 		var srv = match listener.Accept() {
 			.Ok(s) => s
 			.Err(e) => {
-				_ = doneCh <- "accept failed: " + e
+				_ = doneCh <- "accept failed: " + e.ToString()
 				return
 			}
 		}
-		srv.SetReadTimeoutMs(5000)
+		srv.SetReadTimeout(time.Duration.FromMillis(5000))
 		MockSendPacket(srv, MockBuildNativeHandshake(), 0 as U8)
 		match MockReadOnePacket(srv) {
 			.Ok(_) => {}
@@ -1460,20 +1459,20 @@ fun TestP0PoolRollbackOnTransactionServerError(t: ^testing.Test) {
 @Test
 fun TestP0PoolMaxOpenAndConcurrency(t: ^testing.Test) {
 	// MY-3: maxOpen limit enforced and pool state is synchronized under concurrent access.
-	let listener1 = match net.TcpListener.Listen("127.0.0.1", 0) {
+	let listener1 = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener1 failed: " + e)
+			t.Fail("listener1 failed: " + e.ToString())
 			return
 		}
 	}
-	let port1 = listener1.Port()
+	let port1 = listener1.Port() as I64
 	let done1 = Channel[String].New(1)
 	_ = spawn {
 		var l = listener1
 		if let .Ok(s) = l.Accept() {
 			var srv = s
-			srv.SetReadTimeoutMs(5000)
+			srv.SetReadTimeout(time.Duration.FromMillis(5000))
 			MockSendPacket(srv, MockBuildNativeHandshake(), 0 as U8)
 			if let .Ok(_) = MockReadOnePacket(srv) {
 				MockSendPacket(srv, MockOkPacket(SERVER_STATUS_AUTOCOMMIT), 2 as U8)
@@ -1530,14 +1529,14 @@ fun TestP0PoolMaxOpenAndConcurrency(t: ^testing.Test) {
 	t.Equal(res1, "ok")
 
 	// Concurrent Acquire/Query/Release across 2 workers with maxOpen=2.
-	let listener2 = match net.TcpListener.Listen("127.0.0.1", 0) {
+	let listener2 = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener2 failed: " + e)
+			t.Fail("listener2 failed: " + e.ToString())
 			return
 		}
 	}
-	let port2 = listener2.Port()
+	let port2 = listener2.Port() as I64
 	let done2 = Channel[String].New(1)
 	_ = spawn {
 		var l = listener2
@@ -1547,7 +1546,7 @@ fun TestP0PoolMaxOpenAndConcurrency(t: ^testing.Test) {
 			if let .Ok(s) = l.Accept() {
 				workers.Push(spawn {
 					var srv = s
-					srv.SetReadTimeoutMs(5000)
+					srv.SetReadTimeout(time.Duration.FromMillis(5000))
 					MockSendPacket(srv, MockBuildNativeHandshake(), 0 as U8)
 					match MockReadOnePacket(srv) {
 						.Ok(_) => {}
@@ -1661,25 +1660,25 @@ fun TestStmtCacheReuseAndCaseInsensitiveColumnIndex(t: ^testing.Test) {
 	t.Assert(!AsciiEqualFold("AbC", "aBd"), "AsciiEqualFold negative")
 
 	// Statement cache: repeated QueryParams with the same SQL prepares only once.
-	let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener failed: " + e)
+			t.Fail("listener failed: " + e.ToString())
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	let doneCh = Channel[String].New(1)
 	let counts = box (0 as I64)
 	_ = spawn {
 		var srv = match listener.Accept() {
 			.Ok(s) => s
 			.Err(e) => {
-				_ = doneCh <- "accept failed: " + e
+				_ = doneCh <- "accept failed: " + e.ToString()
 				return
 			}
 		}
-		srv.SetReadTimeoutMs(5000)
+		srv.SetReadTimeout(time.Duration.FromMillis(5000))
 		MockSendPacket(srv, MockBuildNativeHandshake(), 0 as U8)
 		match MockReadOnePacket(srv) {
 			.Ok(_) => {}
@@ -1858,14 +1857,14 @@ fun TestPoolDsnStructuredErrorsAndLimits(t: ^testing.Test) {
 
 @Test
 fun TestStmtCacheEvictsOldestWhenFull(t: ^testing.Test) {
-	let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener failed: " + e)
+			t.Fail("listener failed: " + e.ToString())
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	let doneCh = Channel[String].New(1)
 	let prepares = box (0 as I64)
 	let closes = box (0 as I64)
@@ -1874,11 +1873,11 @@ fun TestStmtCacheEvictsOldestWhenFull(t: ^testing.Test) {
 		var srv = match listener.Accept() {
 			.Ok(s) => s
 			.Err(e) => {
-				_ = doneCh <- "accept failed: " + e
+				_ = doneCh <- "accept failed: " + e.ToString()
 				return
 			}
 		}
-		srv.SetReadTimeoutMs(10000)
+		srv.SetReadTimeout(time.Duration.FromMillis(10000))
 		MockSendPacket(srv, MockBuildNativeHandshake(), 0 as U8)
 		match MockReadOnePacket(srv) {
 			.Ok(_) => {}
@@ -1986,14 +1985,14 @@ fun TestStmtCacheEvictsOldestWhenFull(t: ^testing.Test) {
 fun TestStmtCacheEvictionCloseStmtFailureKeepsCacheConsistent(t: ^testing.Test) {
 	// When CloseStmt fails on the FIFO eviction path, GetOrPrepare must stop before
 	// preparing the new statement and leave cache/order consistent (no 65th PREPARE sent).
-	let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener failed: " + e)
+			t.Fail("listener failed: " + e.ToString())
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	let doneCh = Channel[String].New(1)
 	let prepares = box (0 as I64)
 	let closes = box (0 as I64)
@@ -2001,11 +2000,11 @@ fun TestStmtCacheEvictionCloseStmtFailureKeepsCacheConsistent(t: ^testing.Test) 
 		var srv = match listener.Accept() {
 			.Ok(s) => s
 			.Err(e) => {
-				_ = doneCh <- "accept failed: " + e
+				_ = doneCh <- "accept failed: " + e.ToString()
 				return
 			}
 		}
-		srv.SetReadTimeoutMs(10000)
+		srv.SetReadTimeout(time.Duration.FromMillis(10000))
 		MockSendPacket(srv, MockBuildNativeHandshake(), 0 as U8)
 		match MockReadOnePacket(srv) {
 			.Ok(_) => {}
@@ -2098,14 +2097,14 @@ fun TestStmtCacheEvictionCloseStmtFailureKeepsCacheConsistent(t: ^testing.Test) 
 fun TestPoolRecoversAfterClientSidePreparedError(t: ^testing.Test) {
 	// A client-side failure in the prepared-statement flow must discard the pooled
 	// connection (not cache or leak it) so the next pool operation reconnects cleanly.
-	let listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener failed: " + e)
+			t.Fail("listener failed: " + e.ToString())
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	let doneCh = Channel[String].New(1)
 	_ = spawn {
 		var l = listener
@@ -2114,12 +2113,12 @@ fun TestPoolRecoversAfterClientSidePreparedError(t: ^testing.Test) {
 			var srv = match l.Accept() {
 				.Ok(s) => s
 				.Err(e) => {
-					_ = doneCh <- "accept failed: " + e
+					_ = doneCh <- "accept failed: " + e.ToString()
 					l.Close()
 					return
 				}
 			}
-			srv.SetReadTimeoutMs(5000)
+			srv.SetReadTimeout(time.Duration.FromMillis(5000))
 			MockSendPacket(srv, MockBuildNativeHandshake(), 0 as U8)
 			match MockReadOnePacket(srv) {
 				.Ok(_) => {}

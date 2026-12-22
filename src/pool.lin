@@ -133,7 +133,11 @@ def MysqlPool {
 					return
 				}
 				for (*st).idle.Len() > 0 {
-					var c = (*st).idle.Pop()
+					let popped = match (*st).idle.Pop() {
+						.Some(conn) => conn
+						.None => break
+					}
+					var c = popped
 					if !c.IsClosed() {
 						let cid = (*st).nextConnId
 						(*st).nextConnId += 1
