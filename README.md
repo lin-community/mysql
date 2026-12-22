@@ -24,7 +24,7 @@ Pure-Lin MySQL wire protocol client (v10 / 4.1+ / 8.0 / 8.4) with a unified `Pla
 
 ```toml
 [dependencies]
-"lin-community/mysql" = "0.1.5"
+"lin-community/mysql" = "0.1.6"
 ```
 
 ```bash
