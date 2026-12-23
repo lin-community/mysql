@@ -195,7 +195,7 @@ def MysqlConn {
 			return .Err(MysqlError.Client("mysql: host must not be empty"))
 		}
 		if cfg.port < 0 || cfg.port > 65535 {
-			return .Err(MysqlError.Client("mysql: invalid port " + I64ToString(cfg.port)))
+			return .Err(MysqlError.Client("mysql: invalid port " + cfg.port.ToString()))
 		}
 		let dialAddr = if IsIpLiteral(dialHost) {
 			match net.SocketAddr.FromHostPort(dialHost, cfg.port as U16) {

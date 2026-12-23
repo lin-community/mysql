@@ -2814,7 +2814,7 @@ fun TestLoopbackTlsEd25519HandshakeAndQuery(t: ^testing.Test) {
 		}
 		if sslReq.Len() != 32 {
 			srv.Close()
-			_ = doneCh <- "expected 32-byte SSLRequest, got " + I64ToString(sslReq.Len())
+			_ = doneCh <- "expected 32-byte SSLRequest, got " + sslReq.Len().ToString()
 			return
 		}
 		let caps = sslReq[0] as U32 | sslReq[1] as U32 << 8 | sslReq[2] as U32 << 16 | sslReq[3] as U32 << 24
