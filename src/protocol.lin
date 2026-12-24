@@ -6,44 +6,8 @@
 import std.encoding
 
 // ============================================================================
-// Errors, Typed Values, Rows, Results & Command Encoders
+// Typed Values, Rows, Results & Command Encoders
 // ============================================================================
-
-/// Error returned by MySQL client operations (preserving server `ERR_Packet` code & SQLSTATE).
-pub struct MysqlError {
-	pub code: U16
-	pub sqlState: String
-	pub message: String
-}
-
-def MysqlError {
-	/// Constructs a client-side protocol/transport error (`code = 0`).
-	pub fun Client(message: String) -> MysqlError {
-		MysqlError{ code: 0 as U16; sqlState: ""; message: message }
-	}
-
-	/// Constructs a server error from a parsed `ErrPacket`.
-
-	pub fun FromErrPacket(err: ErrPacket) -> MysqlError {
-		MysqlError{ code: err.errorCode; sqlState: err.sqlState; message: err.message }
-	}
-
-	/// Returns `true` if this error originated from a MySQL server `ERR_Packet`.
-
-	pub fun IsServerError(self) -> Bool {
-		self.code != 0 as U16
-	}
-
-	/// Formats this error as a human-readable message.
-
-	pub fun ToString(self) -> String {
-		if self.code == 0 as U16 { return self.message }
-		if self.sqlState.Len() > 0 {
-			return "ERROR " + FormatU64(self.code as U64) + " (" + self.sqlState + "): " + self.message
-		}
-		"ERROR " + FormatU64(self.code as U64) + ": " + self.message
-	}
-}
 
 /// Typed MySQL column / parameter value supporting both text and binary protocols.
 pub enum MysqlValue {
@@ -67,9 +31,9 @@ def MysqlValue {
 
 	/// Converts this value into a `String` if non-null.
 
-	pub fun AsString(self) -> String ! String {
+	pub fun AsString(self) -> String ! MysqlError {
 		match self {
-			.Null => .Err("mysql: value is NULL")
+			.Null => .Err(MysqlError.New(.InvalidInput, "mysql: value is NULL"))
 			.Bool(b) => .Ok(if b { "true" } else { "false" })
 			.Int(v) => .Ok(FormatI64(v))
 			.Uint(v) => .Ok(FormatU64(v))
@@ -85,14 +49,14 @@ def MysqlValue {
 
 	/// Converts this value into a signed `I64` if compatible.
 
-	pub fun AsI64(self) -> I64 ! String {
+	pub fun AsI64(self) -> I64 ! MysqlError {
 		match self {
-			.Null => .Err("mysql: value is NULL")
+			.Null => .Err(MysqlError.New(.InvalidInput, "mysql: value is NULL"))
 			.Bool(b) => .Ok(if b { 1 } else { 0 })
 			.Int(v) => .Ok(v)
 			.Uint(v) => {
 				if v > 9223372036854775807 as U64 {
-					return .Err("mysql: unsigned value overflows I64")
+					return .Err(MysqlError.New(.InvalidInput, "mysql: unsigned value overflows I64"))
 				}
 				.Ok(v as I64)
 			}
@@ -100,14 +64,14 @@ def MysqlValue {
 			.Text(s) => {
 				match ParseI64String(s) {
 					.Some(v) => .Ok(v)
-					.None => .Err("mysql: cannot parse I64 from '" + s + "'")
+					.None => .Err(MysqlError.New(.InvalidInput, "mysql: cannot parse I64 from '" + s + "'"))
 				}
 			}
 			.Bytes(bs) => {
 				let s = BytesToString(bs)
 				match ParseI64String(s) {
 					.Some(v) => .Ok(v)
-					.None => .Err("mysql: cannot parse I64 from bytes")
+					.None => .Err(MysqlError.New(.InvalidInput, "mysql: cannot parse I64 from bytes"))
 				}
 			}
 		}
@@ -115,30 +79,34 @@ def MysqlValue {
 
 	/// Converts this value into an unsigned `U64` if compatible.
 
-	pub fun AsU64(self) -> U64 ! String {
+	pub fun AsU64(self) -> U64 ! MysqlError {
 		match self {
-			.Null => .Err("mysql: value is NULL")
+			.Null => .Err(MysqlError.New(.InvalidInput, "mysql: value is NULL"))
 			.Bool(b) => .Ok(if b { 1 as U64 } else { 0 as U64 })
 			.Int(v) => {
-				if v < 0 { return .Err("mysql: negative value cannot convert to U64") }
+				if v < 0 {
+					return .Err(MysqlError.New(.InvalidInput, "mysql: negative value cannot convert to U64"))
+				}
 				.Ok(v as U64)
 			}
 			.Uint(v) => .Ok(v)
 			.Float(v) => {
-				if v < 0.0 { return .Err("mysql: negative float cannot convert to U64") }
+				if v < 0.0 {
+					return .Err(MysqlError.New(.InvalidInput, "mysql: negative float cannot convert to U64"))
+				}
 				.Ok(v as U64)
 			}
 			.Text(s) => {
 				match ParseU64String(s) {
 					.Some(v) => .Ok(v)
-					.None => .Err("mysql: cannot parse U64 from '" + s + "'")
+					.None => .Err(MysqlError.New(.InvalidInput, "mysql: cannot parse U64 from '" + s + "'"))
 				}
 			}
 			.Bytes(bs) => {
 				let s = BytesToString(bs)
 				match ParseU64String(s) {
 					.Some(v) => .Ok(v)
-					.None => .Err("mysql: cannot parse U64 from bytes")
+					.None => .Err(MysqlError.New(.InvalidInput, "mysql: cannot parse U64 from bytes"))
 				}
 			}
 		}
@@ -146,9 +114,9 @@ def MysqlValue {
 
 	/// Converts this value into an `F64` if compatible.
 
-	pub fun AsF64(self) -> F64 ! String {
+	pub fun AsF64(self) -> F64 ! MysqlError {
 		match self {
-			.Null => .Err("mysql: value is NULL")
+			.Null => .Err(MysqlError.New(.InvalidInput, "mysql: value is NULL"))
 			.Bool(b) => .Ok(if b { 1.0 } else { 0.0 })
 			.Int(v) => .Ok(v as F64)
 			.Uint(v) => .Ok(v as F64)
@@ -156,14 +124,14 @@ def MysqlValue {
 			.Text(s) => {
 				match ParseF64String(s) {
 					.Some(v) => .Ok(v)
-					.None => .Err("mysql: cannot parse F64 from '" + s + "'")
+					.None => .Err(MysqlError.New(.InvalidInput, "mysql: cannot parse F64 from '" + s + "'"))
 				}
 			}
 			.Bytes(bs) => {
 				let s = BytesToString(bs)
 				match ParseF64String(s) {
 					.Some(v) => .Ok(v)
-					.None => .Err("mysql: cannot parse F64 from bytes")
+					.None => .Err(MysqlError.New(.InvalidInput, "mysql: cannot parse F64 from bytes"))
 				}
 			}
 		}
@@ -171,9 +139,9 @@ def MysqlValue {
 
 	/// Converts this value into a `Bool` if compatible.
 
-	pub fun AsBool(self) -> Bool ! String {
+	pub fun AsBool(self) -> Bool ! MysqlError {
 		match self {
-			.Null => .Err("mysql: value is NULL")
+			.Null => .Err(MysqlError.New(.InvalidInput, "mysql: value is NULL"))
 			.Bool(b) => .Ok(b)
 			.Int(v) => .Ok(v != 0)
 			.Uint(v) => .Ok(v != 0 as U64)
@@ -186,20 +154,20 @@ def MysqlValue {
 				if low == "0" || low == "false" || low == "f" || low == "no" {
 					return .Ok(false)
 				}
-				.Err("mysql: cannot parse Bool from '" + s + "'")
+				.Err(MysqlError.New(.InvalidInput, "mysql: cannot parse Bool from '" + s + "'"))
 			}
 			.Bytes(bs) => {
 				if bs.Len() == 1 { return .Ok(bs[0] != 0 as U8) }
-				.Err("mysql: cannot convert byte slice to Bool")
+				.Err(MysqlError.New(.InvalidInput, "mysql: cannot convert byte slice to Bool"))
 			}
 		}
 	}
 
 	/// Converts this value into raw `List[U8]` bytes if non-null.
 
-	pub fun AsBytes(self) -> List[U8] ! String {
+	pub fun AsBytes(self) -> List[U8] ! MysqlError {
 		match self {
-			.Null => .Err("mysql: value is NULL")
+			.Null => .Err(MysqlError.New(.InvalidInput, "mysql: value is NULL"))
 			.Bytes(bs) => .Ok(bs)
 			.Text(s) => .Ok(StringToBytes(s))
 			_ => {
@@ -223,13 +191,13 @@ fun IsBinaryColumn(col: ColumnDefinition41) -> Bool {
 }
 
 /// Decodes a MySQL text-protocol `ResultsetRow` packet according to column metadata.
-pub fun DecodeTextRow(payload: List[U8], columns: List[ColumnDefinition41]) -> List[MysqlValue] ! String {
+pub fun DecodeTextRow(payload: List[U8], columns: List[ColumnDefinition41]) -> List[MysqlValue] ! MysqlError {
 	let vals: List[MysqlValue] = []
 	var pos: I64 = 0
 	var i: I64 = 0
 	for i < columns.Len() {
 		if pos >= payload.Len() {
-			return .Err("mysql: text row: unexpected end of row payload")
+			return .Err(MysqlError.New(.Protocol, "mysql: text row: unexpected end of row payload"))
 		}
 		if payload[pos] == 0xFB as U8 {
 			vals.Push(MysqlValue.Null)
@@ -273,26 +241,30 @@ pub fun DecodeTextRow(payload: List[U8], columns: List[ColumnDefinition41]) -> L
 	.Ok(vals)
 }
 
-fun DecodeBinaryTemporalDate(payload: List[U8], pos: I64, isDateTime: Bool) -> struct(String, I64) ! String {
+fun DecodeBinaryTemporalDate(payload: List[U8], pos: I64, isDateTime: Bool) -> struct(String, I64) ! MysqlError {
 	if pos >= payload.Len() {
-		return .Err("mysql: binary row: truncated temporal length")
+		return .Err(MysqlError.New(.Protocol, "mysql: binary row: truncated temporal length"))
 	}
 	let len = payload[pos] as I64
 	let p = pos + 1
 	if p + len > payload.Len() {
-		return .Err("mysql: binary row: truncated temporal bytes")
+		return .Err(MysqlError.New(.Protocol, "mysql: binary row: truncated temporal bytes"))
 	}
 	if len == 0 {
 		let zero = if isDateTime { "0000-00-00 00:00:00" } else { "0000-00-00" }
 		return .Ok(.(zero, p))
 	}
-	if len < 4 { return .Err("mysql: binary row: invalid date/datetime length") }
+	if len < 4 {
+		return .Err(MysqlError.New(.Protocol, "mysql: binary row: invalid date/datetime length"))
+	}
 	let year = try ReadU16Le(payload, p) as I64
 	let month = payload[p + 2] as I64
 	let day = payload[p + 3] as I64
 	let baseDate = FormatPadDigits(year, 4) + "-" + FormatPadDigits(month, 2) + "-" + FormatPadDigits(day, 2)
 	if len == 4 { return .Ok(.(baseDate, p + 4)) }
-	if len < 7 { return .Err("mysql: binary row: invalid datetime length") }
+	if len < 7 {
+		return .Err(MysqlError.New(.Protocol, "mysql: binary row: invalid datetime length"))
+	}
 	let hour = payload[p + 4] as I64
 	let minute = payload[p + 5] as I64
 	let sec = payload[p + 6] as I64
@@ -305,17 +277,19 @@ fun DecodeBinaryTemporalDate(payload: List[U8], pos: I64, isDateTime: Bool) -> s
 	.Ok(.(dt, p + len))
 }
 
-fun DecodeBinaryTime(payload: List[U8], pos: I64) -> struct(String, I64) ! String {
+fun DecodeBinaryTime(payload: List[U8], pos: I64) -> struct(String, I64) ! MysqlError {
 	if pos >= payload.Len() {
-		return .Err("mysql: binary row: truncated TIME length")
+		return .Err(MysqlError.New(.Protocol, "mysql: binary row: truncated TIME length"))
 	}
 	let len = payload[pos] as I64
 	let p = pos + 1
 	if p + len > payload.Len() {
-		return .Err("mysql: binary row: truncated TIME bytes")
+		return .Err(MysqlError.New(.Protocol, "mysql: binary row: truncated TIME bytes"))
 	}
 	if len == 0 { return .Ok(.("00:00:00", p)) }
-	if len < 8 { return .Err("mysql: binary row: invalid TIME length") }
+	if len < 8 {
+		return .Err(MysqlError.New(.Protocol, "mysql: binary row: invalid TIME length"))
+	}
 	let isNeg = payload[p] != 0 as U8
 	let days = try ReadU32Le(payload, p + 1) as I64
 	let hour = payload[p + 5] as I64
@@ -333,14 +307,14 @@ fun DecodeBinaryTime(payload: List[U8], pos: I64) -> struct(String, I64) ! Strin
 
 /// Decodes a MySQL binary-protocol `BinaryProtocolResultsetRow` packet (`0x00` header +
 /// 2-bit-offset NULL bitmap + typed binary field payloads).
-pub fun DecodeBinaryRow(payload: List[U8], columns: List[ColumnDefinition41]) -> List[MysqlValue] ! String {
+pub fun DecodeBinaryRow(payload: List[U8], columns: List[ColumnDefinition41]) -> List[MysqlValue] ! MysqlError {
 	if payload.Len() < 1 || payload[0] != 0x00 as U8 {
-		return .Err("mysql: binary row: expected 0x00 row header")
+		return .Err(MysqlError.New(.Protocol, "mysql: binary row: expected 0x00 row header"))
 	}
 	let numCols = columns.Len()
 	let nullBitmapLen = (numCols + 7 + 2) / 8
 	if 1 + nullBitmapLen > payload.Len() {
-		return .Err("mysql: binary row: truncated NULL bitmap")
+		return .Err(MysqlError.New(.Protocol, "mysql: binary row: truncated NULL bitmap"))
 	}
 	var pos = 1 + nullBitmapLen
 	let vals: List[MysqlValue] = []
@@ -362,7 +336,9 @@ pub fun DecodeBinaryRow(payload: List[U8], columns: List[ColumnDefinition41]) ->
 		if ct == MYSQL_TYPE_NULL {
 			vals.Push(MysqlValue.Null)
 		} else if ct == MYSQL_TYPE_TINY {
-			if pos >= payload.Len() { return .Err("mysql: binary row: truncated TINY") }
+			if pos >= payload.Len() {
+				return .Err(MysqlError.New(.Protocol, "mysql: binary row: truncated TINY"))
+			}
 			let b = payload[pos]
 			pos += 1
 			if isUnsigned {
@@ -432,7 +408,7 @@ pub fun DecodeBinaryRow(payload: List[U8], columns: List[ColumnDefinition41]) ->
 		i += 1
 	}
 	if pos != payload.Len() {
-		return .Err("mysql: binary row: unexpected trailing bytes (" + FormatI64(payload.Len() - pos) + " extra)")
+		return .Err(MysqlError.New(.Protocol, "mysql: binary row: unexpected trailing bytes (" + FormatI64(payload.Len() - pos) + " extra)"))
 	}
 	.Ok(vals)
 }

@@ -81,7 +81,7 @@ fun TestPacketFramingSingleAndMultiPacket(t: ^testing.Test) {
 			t.Equal(res.1, 7 as U8)
 			t.Equal(res.2, 4)
 		}
-		.Err(e) => t.Fail("decode empty packet failed: " + e)
+		.Err(e) => t.Fail("decode empty packet failed: " + e.ToString())
 	}
 
 	// 2. Multi-packet non-multiple (20 bytes with maxChunk=8 -> 8 + 8 + 4, seq 255 -> 0 -> 1)
@@ -98,7 +98,7 @@ fun TestPacketFramingSingleAndMultiPacket(t: ^testing.Test) {
 			t.Equal(res.1, 1 as U8)
 			t.Equal(res.2, framed20.Len())
 		}
-		.Err(e) => t.Fail("reassemble 20-byte multi-packet failed: " + e)
+		.Err(e) => t.Fail("reassemble 20-byte multi-packet failed: " + e.ToString())
 	}
 
 	// 3. Multi-packet exact multiple (16 bytes with maxChunk=8 -> 8 + 8 + 0 terminator)
@@ -116,7 +116,7 @@ fun TestPacketFramingSingleAndMultiPacket(t: ^testing.Test) {
 			t.Equal(res.1, 7 as U8)
 			t.Equal(res.2, framed16.Len())
 		}
-		.Err(e) => t.Fail("reassemble exact-multiple multi-packet failed: " + e)
+		.Err(e) => t.Fail("reassemble exact-multiple multi-packet failed: " + e.ToString())
 	}
 
 	// 4. Truncated packet rejection
@@ -141,7 +141,7 @@ fun TestLenEncIntAndString(t: ^testing.Test) {
 				t.Equal(res.0, vals[i])
 				t.Equal(res.1, expectedLens[i])
 			}
-			.Err(e) => t.Fail("ReadLenEncInt failed: " + e)
+			.Err(e) => t.Fail("ReadLenEncInt failed: " + e.ToString())
 		}
 		i += 1
 	}
@@ -157,10 +157,10 @@ fun TestLenEncIntAndString(t: ^testing.Test) {
 					t.Equal(r2.0, "hello 世界")
 					t.Equal(r2.1, sbuf.Len())
 				}
-				.Err(e) => t.Fail("second ReadLenEncString failed: " + e)
+				.Err(e) => t.Fail("second ReadLenEncString failed: " + e.ToString())
 			}
 		}
-		.Err(e) => t.Fail("first ReadLenEncString failed: " + e)
+		.Err(e) => t.Fail("first ReadLenEncString failed: " + e.ToString())
 	}
 
 	// 0xFB and 0xFF are invalid lenenc_int prefixes
@@ -235,7 +235,7 @@ fun TestBigUintAndRsaOaepPemVector(t: ^testing.Test) {
 			let modHex = HexEncodeBytes(pk.modulus)
 			t.Assert(modHex.StartsWith("c13e5845565130c1ee07996129de6c8a"), "modulus prefix mismatch")
 		}
-		.Err(e) => t.Fail("ParseRsaPublicKeyPem failed: " + e)
+		.Err(e) => t.Fail("ParseRsaPublicKeyPem failed: " + e.ToString())
 	}
 
 	let nonce = MakeByteRange(1, 20)
@@ -247,7 +247,7 @@ fun TestBigUintAndRsaOaepPemVector(t: ^testing.Test) {
 			t.Equal(ct.Len(), 128)
 			t.Equal(HexEncodeBytes(ct), expectedCt)
 		}
-		.Err(e) => t.Fail("EncryptCachingSha2PasswordWithSeed failed: " + e)
+		.Err(e) => t.Fail("EncryptCachingSha2PasswordWithSeed failed: " + e.ToString())
 	}
 }
 
@@ -307,7 +307,7 @@ fun TestProtocolPacketsOkErrEofHandshakeColDef(t: ^testing.Test) {
 			t.Equal(hs.capabilityFlags, caps)
 			t.Equal(hs.characterSet, 45 as U8)
 		}
-		.Err(e) => t.Fail("ParseInitialHandshakeV10 failed: " + e)
+		.Err(e) => t.Fail("ParseInitialHandshakeV10 failed: " + e.ToString())
 	}
 
 	// 2. OK_Packet
@@ -330,7 +330,7 @@ fun TestProtocolPacketsOkErrEofHandshakeColDef(t: ^testing.Test) {
 			t.Equal(ok.warnings, 1 as U16)
 			t.Equal(ok.info, "Rows matched: 3")
 		}
-		.Err(e) => t.Fail("ParseOkPacket failed: " + e)
+		.Err(e) => t.Fail("ParseOkPacket failed: " + e.ToString())
 	}
 
 	// 3. ERR_Packet
@@ -351,7 +351,7 @@ fun TestProtocolPacketsOkErrEofHandshakeColDef(t: ^testing.Test) {
 			t.Assert(me.IsServerError(), "expected server error")
 			t.Equal(me.ToString(), "ERROR 1146 (42S02): Table 'testdb.missing' doesn't exist")
 		}
-		.Err(e) => t.Fail("ParseErrPacket failed: " + e)
+		.Err(e) => t.Fail("ParseErrPacket failed: " + e.ToString())
 	}
 
 	// 4. EOF_Packet
@@ -363,7 +363,7 @@ fun TestProtocolPacketsOkErrEofHandshakeColDef(t: ^testing.Test) {
 			t.Equal(eof.warnings, 2 as U16)
 			t.Equal(eof.statusFlags, SERVER_STATUS_IN_TRANS | SERVER_STATUS_AUTOCOMMIT)
 		}
-		.Err(e) => t.Fail("ParseEofPacket failed: " + e)
+		.Err(e) => t.Fail("ParseEofPacket failed: " + e.ToString())
 	}
 
 	// 5. AuthSwitchRequest & AuthMoreData
@@ -387,7 +387,7 @@ fun TestProtocolPacketsOkErrEofHandshakeColDef(t: ^testing.Test) {
 			t.Equal(sw.pluginName, AUTH_PLUGIN_NATIVE)
 			t.Equal(HexEncodeBytes(sw.authPluginData), HexEncodeBytes(swSalt))
 		}
-		.Err(e) => t.Fail("ParseAuthSwitchRequest failed: " + e)
+		.Err(e) => t.Fail("ParseAuthSwitchRequest failed: " + e.ToString())
 	}
 
 	let moreRaw: List[U8] = [0x01 as U8, CACHING_SHA2_PERFORM_FULL_AUTH]
@@ -396,7 +396,7 @@ fun TestProtocolPacketsOkErrEofHandshakeColDef(t: ^testing.Test) {
 			t.Equal(m.data.Len(), 1)
 			t.Equal(m.data[0], CACHING_SHA2_PERFORM_FULL_AUTH)
 		}
-		.Err(e) => t.Fail("ParseAuthMoreData failed: " + e)
+		.Err(e) => t.Fail("ParseAuthMoreData failed: " + e.ToString())
 	}
 
 	// 6. ColumnDefinition41 & StmtPrepareOk
@@ -410,7 +410,7 @@ fun TestProtocolPacketsOkErrEofHandshakeColDef(t: ^testing.Test) {
 			t.Equal(col.columnType, MYSQL_TYPE_DOUBLE)
 			t.Equal(col.flags, COL_FLAG_NOT_NULL)
 		}
-		.Err(e) => t.Fail("ParseColumnDefinition41 failed: " + e)
+		.Err(e) => t.Fail("ParseColumnDefinition41 failed: " + e.ToString())
 	}
 
 	let prepRaw: List[U8] = [0x00 as U8]
@@ -425,7 +425,7 @@ fun TestProtocolPacketsOkErrEofHandshakeColDef(t: ^testing.Test) {
 			t.Equal(po.numColumns, 3 as U16)
 			t.Equal(po.numParams, 2 as U16)
 		}
-		.Err(e) => t.Fail("ParseStmtPrepareOk failed: " + e)
+		.Err(e) => t.Fail("ParseStmtPrepareOk failed: " + e.ToString())
 	}
 }
 
@@ -508,36 +508,36 @@ fun TestTextAndBinaryRowDecodingAndTypedGetters(t: ^testing.Test) {
 			t.Equal(row.Len(), 8)
 			match row.GetI64ByName("id") {
 				.Ok(v) => t.Equal(v, -42)
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 			match row.GetU64ByName("big_u") {
 				.Ok(v) => t.Equal(v, 18446744073709551615 as U64)
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 			match row.GetF64ByName("score") {
 				.Ok(v) => t.Assert(v > 3.24 && v < 3.26, "expected 3.25")
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 			match row.GetStringByName("title") {
 				.Ok(v) => t.Equal(v, "hello 世界")
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 			match row.GetBytesByName("raw_bin") {
 				.Ok(bs) => t.Equal(HexEncodeBytes(bs), "00feff")
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 			match row.GetBoolByName("flag") {
 				.Ok(b) => t.Assert(b, "expected true")
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 			t.Assert(row.IsNull(6), "expected col 6 NULL")
 			t.Assert(row.IsNullByName("note"), "expected note NULL")
 			match row.GetStringByName("created_at") {
 				.Ok(v) => t.Equal(v, "2026-04-17 12:34:56")
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 		}
-		.Err(e) => t.Fail("DecodeTextRow failed: " + e)
+		.Err(e) => t.Fail("DecodeTextRow failed: " + e.ToString())
 	}
 
 	// 2. Binary protocol row (col 6 NULL -> bitPos = 6 + 2 = 8 -> byte 1, bit 0!)
@@ -565,35 +565,35 @@ fun TestTextAndBinaryRowDecodingAndTypedGetters(t: ^testing.Test) {
 			let row = MysqlRow{ columns: cols; values: vals }
 			match row.GetI64(0) {
 				.Ok(v) => t.Equal(v, i64Min)
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 			match row.GetU64(1) {
 				.Ok(v) => t.Equal(v, 18446744073709551615 as U64)
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 			match row.GetF64(2) {
 				.Ok(v) => t.Assert(v < -2.74 && v > -2.76, "expected -2.75")
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 			match row.GetString(3) {
 				.Ok(v) => t.Equal(v, "bin-text")
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 			match row.GetBytes(4) {
 				.Ok(bs) => t.Equal(HexEncodeBytes(bs), "00feff")
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 			match row.GetI64(5) {
 				.Ok(v) => t.Equal(v, -5)
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 			t.Assert(row.IsNull(6), "expected col 6 NULL in binary row")
 			match row.GetString(7) {
 				.Ok(v) => t.Equal(v, "2026-04-17 12:34:56.000789")
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 		}
-		.Err(e) => t.Fail("DecodeBinaryRow failed: " + e)
+		.Err(e) => t.Fail("DecodeBinaryRow failed: " + e.ToString())
 	}
 
 	// 3. EncodeComStmtExecute parameter encoding check
@@ -619,7 +619,7 @@ fun TestParseDsn(t: ^testing.Test) {
 			t.Equal(cfg.charset, 45 as U8)
 			t.Equal(cfg.timeoutMs, 5000)
 		}
-		.Err(e) => t.Fail("ParseDsn full URI failed: " + e)
+		.Err(e) => t.Fail("ParseDsn full URI failed: " + e.ToString())
 	}
 
 	// Password containing raw '@'
@@ -631,7 +631,7 @@ fun TestParseDsn(t: ^testing.Test) {
 			t.Equal(cfg.port, 3306)
 			t.Equal(cfg.database, "testdb")
 		}
-		.Err(e) => t.Fail("ParseDsn with @ in password failed: " + e)
+		.Err(e) => t.Fail("ParseDsn with @ in password failed: " + e.ToString())
 	}
 
 	// Minimal DSN & IPv6 host
@@ -641,7 +641,7 @@ fun TestParseDsn(t: ^testing.Test) {
 			t.Equal(cfg.port, 3308)
 			t.Equal(cfg.database, "")
 		}
-		.Err(e) => t.Fail("ParseDsn IPv6 failed: " + e)
+		.Err(e) => t.Fail("ParseDsn IPv6 failed: " + e.ToString())
 	}
 
 	// Reject malformed DSNs
@@ -661,19 +661,19 @@ fun TestParseDsnAllowPublicKeyRetrieval(t: ^testing.Test) {
 	// Default remains false (no query parameter)
 	match ParseDsn("mysql://root@127.0.0.1/db") {
 		.Ok(cfg) => t.Assert(!cfg.allowPublicKeyRetrieval, "default must keep allowPublicKeyRetrieval=false")
-		.Err(e) => t.Fail("ParseDsn default failed: " + e)
+		.Err(e) => t.Fail("ParseDsn default failed: " + e.ToString())
 	}
 
 	// Explicit true
 	match ParseDsn("mysql://root@127.0.0.1/db?allowPublicKeyRetrieval=true") {
 		.Ok(cfg) => t.Assert(cfg.allowPublicKeyRetrieval, "?allowPublicKeyRetrieval=true must enable")
-		.Err(e) => t.Fail("ParseDsn allowPublicKeyRetrieval=true failed: " + e)
+		.Err(e) => t.Fail("ParseDsn allowPublicKeyRetrieval=true failed: " + e.ToString())
 	}
 
 	// Explicit false
 	match ParseDsn("mysql://root@127.0.0.1/db?allowPublicKeyRetrieval=false") {
 		.Ok(cfg) => t.Assert(!cfg.allowPublicKeyRetrieval, "?allowPublicKeyRetrieval=false must disable")
-		.Err(e) => t.Fail("ParseDsn allowPublicKeyRetrieval=false failed: " + e)
+		.Err(e) => t.Fail("ParseDsn allowPublicKeyRetrieval=false failed: " + e.ToString())
 	}
 
 	// Case-insensitive key and value, combined with other params and URL encoding
@@ -683,7 +683,7 @@ fun TestParseDsnAllowPublicKeyRetrieval(t: ^testing.Test) {
 			t.Equal(cfg.charset, 45 as U8)
 			t.Equal(cfg.timeoutMs, 2500)
 		}
-		.Err(e) => t.Fail("ParseDsn combined params failed: " + e)
+		.Err(e) => t.Fail("ParseDsn combined params failed: " + e.ToString())
 	}
 	match ParseDsn("mysql://root@127.0.0.1/db?timeout=1000&allowPublicKeyRetrieval=FaLsE&charset=utf8mb4") {
 		.Ok(cfg) => {
@@ -691,7 +691,7 @@ fun TestParseDsnAllowPublicKeyRetrieval(t: ^testing.Test) {
 			t.Equal(cfg.timeoutMs, 1000)
 			t.Equal(cfg.charset, 45 as U8)
 		}
-		.Err(e) => t.Fail("ParseDsn combined false failed: " + e)
+		.Err(e) => t.Fail("ParseDsn combined false failed: " + e.ToString())
 	}
 
 	// Invalid values must return a clear error, never be silently ignored
@@ -699,7 +699,7 @@ fun TestParseDsnAllowPublicKeyRetrieval(t: ^testing.Test) {
 	for dsn in invalidDsn {
 		match ParseDsn(dsn) {
 			.Ok(_) => t.Fail("expected invalid allowPublicKeyRetrieval error for: " + dsn)
-			.Err(e) => t.Assert(e.Contains("allowPublicKeyRetrieval"), "error must mention allowPublicKeyRetrieval: " + e)
+			.Err(e) => t.Assert(e.message.Contains("allowPublicKeyRetrieval"), "error must mention allowPublicKeyRetrieval: " + e.ToString())
 		}
 	}
 }
@@ -975,11 +975,11 @@ fun TestLoopbackMockServerHandshakeAndQuery(t: ^testing.Test) {
 			t.Equal(qr.rows.Len(), 1)
 			match qr.rows[0].GetI64ByName("id") {
 				.Ok(v) => t.Equal(v, 777)
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 			match qr.rows[0].GetStringByName("name") {
 				.Ok(s) => t.Equal(s, "lin-lang")
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 		}
 		.Err(err) => t.Fail("mock Query failed: " + err.ToString())
@@ -990,11 +990,11 @@ fun TestLoopbackMockServerHandshakeAndQuery(t: ^testing.Test) {
 			t.Equal(qr.rows.Len(), 1)
 			match qr.rows[0].GetI64ByName("id") {
 				.Ok(v) => t.Equal(v, 888)
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 			match qr.rows[0].GetStringByName("tag") {
 				.Ok(s) => t.Equal(s, "binary-ok")
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 		}
 		.Err(err) => t.Fail("mock QueryParams failed: " + err.ToString())
@@ -1107,7 +1107,7 @@ fun TestP0HandshakeAuthDataLenZeroFloatPrecisionAndTrailingBytes(t: ^testing.Tes
 			t.Equal(hs.authPluginName, AUTH_PLUGIN_NATIVE)
 			t.Equal(hs.authPluginData.Len(), 8)
 		}
-		.Err(e) => t.Fail("ParseInitialHandshakeV10 authDataLen=0 failed: " + e)
+		.Err(e) => t.Fail("ParseInitialHandshakeV10 authDataLen=0 failed: " + e.ToString())
 	}
 
 	// MY-9: ParseF64String precision & bounds
@@ -1136,7 +1136,7 @@ fun TestP0HandshakeAuthDataLenZeroFloatPrecisionAndTrailingBytes(t: ^testing.Tes
 	let col = match ParseColumnDefinition41(colRaw) {
 		.Ok(c) => c
 		.Err(e) => {
-			t.Fail("col parse failed: " + e)
+			t.Fail("col parse failed: " + e.ToString())
 			return
 		}
 	}
@@ -1146,14 +1146,14 @@ fun TestP0HandshakeAuthDataLenZeroFloatPrecisionAndTrailingBytes(t: ^testing.Tes
 	binRow.Push(0xFF as U8) // trailing garbage
 	match DecodeBinaryRow(binRow, cols) {
 		.Ok(_) => t.Fail("DecodeBinaryRow must reject trailing bytes")
-		.Err(e) => t.Assert(e.Contains("trailing"), "trailing bytes error: " + e)
+		.Err(e) => t.Assert(e.message.Contains("trailing"), "trailing bytes error: " + e.ToString())
 	}
 	// Without trailing bytes succeeds
 	let goodRow: List[U8] = [0x00 as U8, 0x00 as U8]
 	WriteU64Le(goodRow, 42 as U64)
 	match DecodeBinaryRow(goodRow, cols) {
 		.Ok(vals) => t.Equal(vals.Len(), 1)
-		.Err(e) => t.Fail("DecodeBinaryRow good row failed: " + e)
+		.Err(e) => t.Fail("DecodeBinaryRow good row failed: " + e.ToString())
 	}
 }
 
@@ -1539,7 +1539,7 @@ fun TestP1FragmentedLargePacketAndCompaction(t: ^testing.Test) {
 					t.Equal(s.Len(), bigLen)
 					t.Assert(s == MakePatternString(bigLen, 0), "fragmented large row mismatch")
 				}
-				.Err(e) => t.Fail("large row GetString failed: " + e)
+				.Err(e) => t.Fail("large row GetString failed: " + e.ToString())
 			}
 		}
 		.Err(err) => t.Fail("fragmented large query failed: " + err.ToString())
@@ -1557,7 +1557,7 @@ fun TestP1FragmentedLargePacketAndCompaction(t: ^testing.Test) {
 						}
 					}
 					.Err(e) => {
-						t.Fail("row " + FormatI64(i) + " GetString failed: " + e)
+						t.Fail("row " + FormatI64(i) + " GetString failed: " + e.ToString())
 						break
 					}
 				}
@@ -1652,7 +1652,7 @@ fun TestP0MultiResultSetDrainsCompletely(t: ^testing.Test) {
 			t.Equal(qr.rows.Len(), 1)
 			match qr.rows[0].GetString(0) {
 				.Ok(s) => t.Equal(s, "first")
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 		}
 		.Err(err) => t.Fail("multi-result Query failed: " + err.ToString())
@@ -1956,7 +1956,7 @@ fun TestStmtCacheReuseAndCaseInsensitiveColumnIndex(t: ^testing.Test) {
 	let col = match ParseColumnDefinition41(BuildMockColDef("UserName", MYSQL_TYPE_VAR_STRING, 45 as U16, 0 as U16)) {
 		.Ok(c) => c
 		.Err(e) => {
-			t.Fail("col parse failed: " + e)
+			t.Fail("col parse failed: " + e.ToString())
 			return
 		}
 	}
@@ -2061,14 +2061,14 @@ fun TestIsNullOutOfBoundsAndRowColumnCache(t: ^testing.Test) {
 	let colUser = match ParseColumnDefinition41(BuildMockColDef("UserName", MYSQL_TYPE_VAR_STRING, 45 as U16, 0 as U16)) {
 		.Ok(c) => c
 		.Err(e) => {
-			t.Fail("col parse failed: " + e)
+			t.Fail("col parse failed: " + e.ToString())
 			return
 		}
 	}
 	let colId = match ParseColumnDefinition41(BuildMockColDef("UserId", MYSQL_TYPE_LONGLONG, 63 as U16, 0 as U16)) {
 		.Ok(c) => c
 		.Err(e) => {
-			t.Fail("col parse failed: " + e)
+			t.Fail("col parse failed: " + e.ToString())
 			return
 		}
 	}
@@ -2094,14 +2094,14 @@ fun TestIsNullOutOfBoundsAndRowColumnCache(t: ^testing.Test) {
 	let dupColA = match ParseColumnDefinition41(BuildMockColDef("Name", MYSQL_TYPE_VAR_STRING, 45 as U16, 0 as U16)) {
 		.Ok(c) => c
 		.Err(e) => {
-			t.Fail("dup col A parse failed: " + e)
+			t.Fail("dup col A parse failed: " + e.ToString())
 			return
 		}
 	}
 	let dupColB = match ParseColumnDefinition41(BuildMockColDef("name", MYSQL_TYPE_VAR_STRING, 45 as U16, 0 as U16)) {
 		.Ok(c) => c
 		.Err(e) => {
-			t.Fail("dup col B parse failed: " + e)
+			t.Fail("dup col B parse failed: " + e.ToString())
 			return
 		}
 	}
@@ -2505,7 +2505,7 @@ fun TestPoolRecoversAfterClientSidePreparedError(t: ^testing.Test) {
 			t.Equal(qr.rows.Len(), 1)
 			match qr.rows[0].GetString(0) {
 				.Ok(s) => t.Equal(s, "recovered")
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 		}
 		.Err(err) => t.Fail("second pooled QueryParams after failure failed: " + err.ToString())
@@ -2575,7 +2575,7 @@ fun TestP0CachingSha2RejectsPublicKeyRetrievalByDefault(t: ^testing.Test) {
 	t.Assert(!newCfg.allowPublicKeyRetrieval, "MysqlConfig.New must default allowPublicKeyRetrieval=false")
 	match ParseDsn("mysql://root@127.0.0.1/db") {
 		.Ok(dsnCfg) => t.Assert(!dsnCfg.allowPublicKeyRetrieval, "ParseDsn must default allowPublicKeyRetrieval=false")
-		.Err(e) => t.Fail("ParseDsn failed: " + e)
+		.Err(e) => t.Fail("ParseDsn failed: " + e.ToString())
 	}
 
 	let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
@@ -2893,7 +2893,7 @@ fun TestLoopbackTlsEd25519HandshakeAndQuery(t: ^testing.Test) {
 			if qr.rows.Len() > 0 {
 				match qr.rows[0].GetStringByName("name") {
 					.Ok(s) => t.Equal(s, "lin-tls")
-					.Err(e) => t.Fail(e)
+					.Err(e) => t.Fail(e.ToString())
 				}
 			}
 		}
@@ -3171,7 +3171,7 @@ fun TestLoopbackIpv6HandshakeAndQuery(t: ^testing.Test) {
 			if qr.rows.Len() > 0 {
 				match qr.rows[0].GetString(0) {
 					.Ok(s) => t.Equal(s, "ipv6-ok")
-					.Err(e) => t.Fail(e)
+					.Err(e) => t.Fail(e.ToString())
 				}
 			}
 		}
@@ -3306,7 +3306,7 @@ fun TestLiveMysqlDockerIntegration(t: ^testing.Test) {
 	let baseCfg = match ParseDsn(dsn) {
 		.Ok(c) => c
 		.Err(e) => {
-			t.Fail("live ParseDsn failed: " + e)
+			t.Fail("live ParseDsn failed: " + e.ToString())
 			return
 		}
 	}
@@ -3364,27 +3364,27 @@ fun TestLiveMysqlDockerIntegration(t: ^testing.Test) {
 			let row = qr.rows[0]
 			match row.GetStringByName("code") {
 				.Ok(s) => t.Equal(s, "text-1")
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 			match row.GetI64ByName("qty") {
 				.Ok(v) => t.Equal(v, -12345)
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 			match row.GetU64ByName("uval") {
 				.Ok(v) => t.Equal(v, 18446744073709551610 as U64)
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 			match row.GetF64ByName("price") {
 				.Ok(v) => t.Assert(v > 19.74 && v < 19.76, "expected 19.75")
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 			match row.GetBoolByName("active") {
 				.Ok(b) => t.Assert(b, "expected active=true")
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 			match row.GetBytesByName("raw_data") {
 				.Ok(bs) => t.Equal(HexEncodeBytes(bs), "00feff41")
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 		}
 		.Err(err) => t.Fail("text SELECT failed: " + err.ToString())
@@ -3413,27 +3413,27 @@ fun TestLiveMysqlDockerIntegration(t: ^testing.Test) {
 			let row = qr.rows[0]
 			match row.GetStringByName("code") {
 				.Ok(s) => t.Equal(s, "bin-1")
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 			match row.GetI64ByName("qty") {
 				.Ok(v) => t.Equal(v, -9876543210)
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 			match row.GetU64ByName("uval") {
 				.Ok(v) => t.Equal(v, 9999999999999999999 as U64)
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 			match row.GetF64ByName("price") {
 				.Ok(v) => t.Assert(v < -42.124 && v > -42.126, "expected -42.125")
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 			match row.GetBoolByName("active") {
 				.Ok(b) => t.Assert(!b, "expected active=false")
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 			match row.GetBytesByName("raw_data") {
 				.Ok(bs) => t.Equal(HexEncodeBytes(bs), "00017f80feff")
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 			t.Assert(row.IsNullByName("note"), "expected NULL note")
 		}
@@ -3449,15 +3449,15 @@ fun TestLiveMysqlDockerIntegration(t: ^testing.Test) {
 					t.Equal(qr.rows.Len(), 1)
 					match qr.rows[0].GetStringByName("d") {
 						.Ok(s) => t.Equal(s, "2026-04-17")
-						.Err(e) => t.Fail(e)
+						.Err(e) => t.Fail(e.ToString())
 					}
 					match qr.rows[0].GetStringByName("dt") {
 						.Ok(s) => t.Equal(s, "2026-04-17 08:09:10.123456")
-						.Err(e) => t.Fail(e)
+						.Err(e) => t.Fail(e.ToString())
 					}
 					match qr.rows[0].GetF64ByName("flt") {
 						.Ok(f) => t.Assert(f > 1.49 && f < 1.51, "expected 1.5")
-						.Err(e) => t.Fail(e)
+						.Err(e) => t.Fail(e.ToString())
 					}
 				}
 				.Err(err) => t.Fail("QueryStmt temporal failed: " + err.ToString())
@@ -3517,7 +3517,7 @@ fun TestLiveMysqlDockerIntegration(t: ^testing.Test) {
 			t.Equal(qr.rows.Len(), 1)
 			match qr.rows[0].GetI64(0) {
 				.Ok(v) => t.Equal(v, 2)
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 		}
 		.Err(err) => t.Fail("verify commit failed: " + err.ToString())
@@ -3562,7 +3562,7 @@ fun TestLiveMysqlDockerIntegration(t: ^testing.Test) {
 			t.Equal(qr.rows.Len(), 1)
 			match qr.rows[0].GetI64ByName("cnt") {
 				.Ok(v) => t.Equal(v, 2)
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 		}
 		.Err(err) => t.Fail("pool.QueryParams failed: " + err.ToString())
@@ -3574,7 +3574,7 @@ fun TestLiveMysqlDockerIntegration(t: ^testing.Test) {
 			t.Equal(qr.rows.Len(), 1)
 			match qr.rows[0].GetI64(0) {
 				.Ok(v) => t.Equal(v, 2)
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 		}
 		.Err(err) => t.Fail("pool.Query failed: " + err.ToString())
@@ -3586,4 +3586,29 @@ fun TestLiveMysqlDockerIntegration(t: ^testing.Test) {
 	// Cleanup
 	_ = conn1.Exec("DROP TABLE IF EXISTS lin_mysql_it_items")
 	conn1.Close()
+}
+
+@Test
+fun TestStructuredMysqlError(t: ^testing.Test) {
+	let e1 = MysqlError.New(.InvalidConfig, "bad dsn")
+	let e2 = MysqlError.New(.InvalidConfig, "bad dsn")
+	let e3 = MysqlError.New(.Protocol, "bad dsn")
+	t.Assert(e1 == e2, "equal MysqlError should match")
+	t.Assert(e1 != e3, "different MysqlErrorKind should differ")
+	t.Equal(e1.kind, MysqlErrorKind.InvalidConfig)
+	t.Equal(e1.ToString(), "invalid_config: bad dsn")
+	t.Assert(!e1.IsServerError(), "client error must not be server error")
+
+	match ParseDsn("http://localhost:3306/db") {
+		.Ok(_) => t.Fail("expected ParseDsn failure")
+		.Err(e) => t.Equal(e.kind, MysqlErrorKind.InvalidConfig)
+	}
+	match MysqlValue.Null.AsI64() {
+		.Ok(_) => t.Fail("expected Null.AsI64 failure")
+		.Err(e) => t.Equal(e.kind, MysqlErrorKind.InvalidInput)
+	}
+	match ReadU16Le([1 as U8], 0) {
+		.Ok(_) => t.Fail("expected ReadU16Le EOF failure")
+		.Err(e) => t.Equal(e.kind, MysqlErrorKind.Protocol)
+	}
 }

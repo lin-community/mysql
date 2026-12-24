@@ -130,11 +130,11 @@ fun GenerateOaepSeedWith(provider: () -> List[U8] ! String) -> List[U8] ! MysqlE
 	match provider() {
 		.Ok(bs) => {
 			if bs.Len() != 20 {
-				return .Err(MysqlError.Client("mysql: auth: CSPRNG returned invalid seed length"))
+				return .Err(MysqlError.New(.Crypto, "mysql: auth: CSPRNG returned invalid seed length"))
 			}
 			.Ok(bs)
 		}
-		.Err(e) => .Err(MysqlError.Client("mysql: auth: CSPRNG failed: " + e))
+		.Err(e) => .Err(MysqlError.New(.Crypto, "mysql: auth: CSPRNG failed: " + e))
 	}
 }
 
@@ -155,9 +155,9 @@ fun ComputePluginAuthResponse(plugin: String, password: String, nonce: List[U8])
 		return .Ok(ScrambleNativePassword(password, nonce))
 	}
 	if plugin == AUTH_PLUGIN_CLEAR {
-		return .Err(MysqlError.Client("mysql: auth: refusing mysql_clear_password over plaintext TCP connection"))
+		return .Err(MysqlError.New(.Auth, "mysql: auth: refusing mysql_clear_password over plaintext TCP connection"))
 	}
-	.Err(MysqlError.Client("mysql: auth: unsupported authentication plugin '" + plugin + "'"))
+	.Err(MysqlError.New(.Unsupported, "mysql: auth: unsupported authentication plugin '" + plugin + "'"))
 }
 
 pub struct MysqlConn {
@@ -192,23 +192,23 @@ def MysqlConn {
 	pub fun ConnectWithMaxPayload(cfg: MysqlConfig, maxPayloadBytes: I64) -> MysqlConn ! MysqlError {
 		var dialHost = AsciiTrim(cfg.host)
 		if dialHost.Len() == 0 {
-			return .Err(MysqlError.Client("mysql: host must not be empty"))
+			return .Err(MysqlError.New(.InvalidConfig, "mysql: host must not be empty"))
 		}
 		if cfg.port < 0 || cfg.port > 65535 {
-			return .Err(MysqlError.Client("mysql: invalid port " + cfg.port.ToString()))
+			return .Err(MysqlError.New(.InvalidConfig, "mysql: invalid port " + cfg.port.ToString()))
 		}
 		let dialAddr = if IsIpLiteral(dialHost) {
 			match net.SocketAddr.FromHostPort(dialHost, cfg.port as U16) {
 				.Some(a) => a
-				.None => return .Err(MysqlError.Client("mysql: invalid IP literal '" + dialHost + "'"))
+				.None => return .Err(MysqlError.New(.InvalidConfig, "mysql: invalid IP literal '" + dialHost + "'"))
 			}
 		} else {
 			let ips = match net.Resolve(dialHost) {
 				.Ok(list) => list
-				.Err(e) => return .Err(MysqlError.Client("mysql: DNS resolve failed for '" + dialHost + "': " + e.ToString()))
+				.Err(e) => return .Err(MysqlError.New(.Io, "mysql: DNS resolve failed for '" + dialHost + "': " + e.ToString()))
 			}
 			if ips.Len() == 0 {
-				return .Err(MysqlError.Client("mysql: DNS resolve failed for '" + dialHost + "'"))
+				return .Err(MysqlError.New(.Io, "mysql: DNS resolve failed for '" + dialHost + "'"))
 			}
 			net.SocketAddr.New(ips[0], cfg.port as U16)
 		}
@@ -219,7 +219,7 @@ def MysqlConn {
 		}
 		var tcp = match net.TcpStream.ConnectWith(dialAddr, connectOpts) {
 			.Ok(s) => s
-			.Err(e) => return .Err(MysqlError.Client("mysql: connect failed: " + e.ToString()))
+			.Err(e) => return .Err(MysqlError.New(.Io, "mysql: connect failed: " + e.ToString()))
 		}
 		_ = tcp.SetNoDelay(true)
 		if cfg.timeoutMs > 0 {
@@ -262,10 +262,7 @@ def MysqlConn {
 	/// Parses a `mysql://` DSN and connects to the MySQL server.
 
 	pub fun ConnectDsn(dsn: String) -> MysqlConn ! MysqlError {
-		let cfg = match ParseDsn(dsn) {
-			.Ok(c) => c
-			.Err(e) => return .Err(MysqlError.Client(e))
-		}
+		let cfg = try ParseDsn(dsn)
 		MysqlConn.Connect(cfg)
 	}
 
@@ -329,16 +326,18 @@ def MysqlConn {
 	/// Sends `COM_PING` to verify that the connection and server are alive.
 
 	pub fun Ping(var self) -> Unit ! MysqlError {
-		if self.closed { return .Err(MysqlError.Client("mysql: connection is closed")) }
+		if self.closed {
+			return .Err(MysqlError.New(.Closed, "mysql: connection is closed"))
+		}
 		_ = try self.SendPayload(EncodeComPing(), 0 as U8)
 		let pktRes = try self.RecvPayload()
 		let pkt = pktRes.0
 		if pkt.Len() == 0 {
-			return .Err(MysqlError.Client("mysql: empty ping response"))
+			return .Err(MysqlError.New(.Protocol, "mysql: empty ping response"))
 		}
 		if pkt[0] == 0xFF as U8 { return .Err(ParseServerErr(pkt)) }
 		if pkt[0] != 0x00 as U8 {
-			return .Err(MysqlError.Client("mysql: unexpected ping response packet"))
+			return .Err(MysqlError.New(.Protocol, "mysql: unexpected ping response packet"))
 		}
 		.Ok(.())
 	}
@@ -346,7 +345,9 @@ def MysqlConn {
 	/// Executes a SQL statement via text protocol (`COM_QUERY`) and returns affected rows / last insert ID.
 
 	pub fun Exec(var self, sql: String) -> ExecResult ! MysqlError {
-		if self.closed { return .Err(MysqlError.Client("mysql: connection is closed")) }
+		if self.closed {
+			return .Err(MysqlError.New(.Closed, "mysql: connection is closed"))
+		}
 		_ = try self.SendPayload(EncodeComQuery(sql), 0 as U8)
 		self.ReadExecResponse()
 	}
@@ -354,7 +355,9 @@ def MysqlConn {
 	/// Executes a SQL query via text protocol (`COM_QUERY`) and returns all columns and rows.
 
 	pub fun Query(var self, sql: String) -> QueryResult ! MysqlError {
-		if self.closed { return .Err(MysqlError.Client("mysql: connection is closed")) }
+		if self.closed {
+			return .Err(MysqlError.New(.Closed, "mysql: connection is closed"))
+		}
 		_ = try self.SendPayload(EncodeComQuery(sql), 0 as U8)
 		self.ReadQueryResponse(false)
 	}
@@ -362,28 +365,24 @@ def MysqlConn {
 	/// Prepares a parameterized SQL statement on the server (`COM_STMT_PREPARE`).
 
 	pub fun Prepare(var self, sql: String) -> PreparedStmt ! MysqlError {
-		if self.closed { return .Err(MysqlError.Client("mysql: connection is closed")) }
+		if self.closed {
+			return .Err(MysqlError.New(.Closed, "mysql: connection is closed"))
+		}
 		_ = try self.SendPayload(EncodeComStmtPrepare(sql), 0 as U8)
 		let pktRes = try self.RecvPayload()
 		let pkt = pktRes.0
 		if pkt.Len() == 0 {
-			return .Err(MysqlError.Client("mysql: empty COM_STMT_PREPARE response"))
+			return .Err(MysqlError.New(.Protocol, "mysql: empty COM_STMT_PREPARE response"))
 		}
 		if pkt[0] == 0xFF as U8 { return .Err(ParseServerErr(pkt)) }
-		let prepOk = match ParseStmtPrepareOk(pkt) {
-			.Ok(ok) => ok
-			.Err(e) => return .Err(MysqlError.Client(e))
-		}
+		let prepOk = try ParseStmtPrepareOk(pkt)
 
 		let paramDefs: List[ColumnDefinition41] = []
 		if prepOk.numParams > 0 as U16 {
 			var i: I64 = 0
 			for i < prepOk.numParams as I64 {
 				let pRes = try self.RecvPayload()
-				let col = match ParseColumnDefinition41(pRes.0) {
-					.Ok(c) => c
-					.Err(e) => return .Err(MysqlError.Client(e))
-				}
+				let col = try ParseColumnDefinition41(pRes.0)
 				paramDefs.Push(col)
 				i += 1
 			}
@@ -397,10 +396,7 @@ def MysqlConn {
 			var i: I64 = 0
 			for i < prepOk.numColumns as I64 {
 				let cRes = try self.RecvPayload()
-				let col = match ParseColumnDefinition41(cRes.0) {
-					.Ok(c) => c
-					.Err(e) => return .Err(MysqlError.Client(e))
-				}
+				let col = try ParseColumnDefinition41(cRes.0)
 				colDefs.Push(col)
 				i += 1
 			}
@@ -421,9 +417,11 @@ def MysqlConn {
 	/// Executes an already-prepared statement (`COM_STMT_EXECUTE`) returning an `ExecResult`.
 
 	pub fun ExecuteStmt(var self, stmt: PreparedStmt, params: List[MysqlValue]) -> ExecResult ! MysqlError {
-		if self.closed { return .Err(MysqlError.Client("mysql: connection is closed")) }
+		if self.closed {
+			return .Err(MysqlError.New(.Closed, "mysql: connection is closed"))
+		}
 		if params.Len() != stmt.numParams as I64 {
-			return .Err(MysqlError.Client("mysql: parameter count mismatch"))
+			return .Err(MysqlError.New(.InvalidInput, "mysql: parameter count mismatch"))
 		}
 		_ = try self.SendPayload(EncodeComStmtExecute(stmt.id, params), 0 as U8)
 		self.ReadExecResponse()
@@ -432,9 +430,11 @@ def MysqlConn {
 	/// Executes an already-prepared query (`COM_STMT_EXECUTE`) returning a binary-decoded `QueryResult`.
 
 	pub fun QueryStmt(var self, stmt: PreparedStmt, params: List[MysqlValue]) -> QueryResult ! MysqlError {
-		if self.closed { return .Err(MysqlError.Client("mysql: connection is closed")) }
+		if self.closed {
+			return .Err(MysqlError.New(.Closed, "mysql: connection is closed"))
+		}
 		if params.Len() != stmt.numParams as I64 {
-			return .Err(MysqlError.Client("mysql: parameter count mismatch"))
+			return .Err(MysqlError.New(.InvalidInput, "mysql: parameter count mismatch"))
 		}
 		_ = try self.SendPayload(EncodeComStmtExecute(stmt.id, params), 0 as U8)
 		self.ReadQueryResponse(true)
@@ -443,7 +443,9 @@ def MysqlConn {
 	/// Deallocates a prepared statement on the server (`COM_STMT_CLOSE`, fire-and-forget per MySQL protocol).
 
 	pub fun CloseStmt(var self, stmt: PreparedStmt) -> Unit ! MysqlError {
-		if self.closed { return .Err(MysqlError.Client("mysql: connection is closed")) }
+		if self.closed {
+			return .Err(MysqlError.New(.Closed, "mysql: connection is closed"))
+		}
 		_ = try self.SendPayload(EncodeComStmtClose(stmt.id), 0 as U8)
 		.Ok(.())
 	}

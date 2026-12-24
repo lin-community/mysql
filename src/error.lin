@@ -1,0 +1,149 @@
+//! Structured error types for `mysql`.
+
+/// Category of an error returned by `mysql` client, pool, or codec operations.
+pub enum MysqlErrorKind {
+	InvalidInput
+	InvalidConfig
+	Protocol
+	Auth
+	Crypto
+	Server
+	LimitExceeded
+	Timeout
+	Io
+	Closed
+	Unsupported
+	Internal
+}
+
+def MysqlErrorKind: Eq, ToString {
+	pub fun Eq(self, other: MysqlErrorKind) -> Bool {
+		match self {
+			.InvalidInput => match other {
+				.InvalidInput => true
+				_ => false
+			}
+			.InvalidConfig => match other {
+				.InvalidConfig => true
+				_ => false
+			}
+			.Protocol => match other {
+				.Protocol => true
+				_ => false
+			}
+			.Auth => match other {
+				.Auth => true
+				_ => false
+			}
+			.Crypto => match other {
+				.Crypto => true
+				_ => false
+			}
+			.Server => match other {
+				.Server => true
+				_ => false
+			}
+			.LimitExceeded => match other {
+				.LimitExceeded => true
+				_ => false
+			}
+			.Timeout => match other {
+				.Timeout => true
+				_ => false
+			}
+			.Io => match other {
+				.Io => true
+				_ => false
+			}
+			.Closed => match other {
+				.Closed => true
+				_ => false
+			}
+			.Unsupported => match other {
+				.Unsupported => true
+				_ => false
+			}
+			.Internal => match other {
+				.Internal => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidInput => "invalid_input"
+			.InvalidConfig => "invalid_config"
+			.Protocol => "protocol"
+			.Auth => "auth"
+			.Crypto => "crypto"
+			.Server => "server"
+			.LimitExceeded => "limit_exceeded"
+			.Timeout => "timeout"
+			.Io => "io"
+			.Closed => "closed"
+			.Unsupported => "unsupported"
+			.Internal => "internal"
+		}
+	}
+}
+
+/// Error returned by MySQL client, pool, and codec operations (preserving server `ERR_Packet` code & SQLSTATE).
+pub struct MysqlError {
+	pub kind: MysqlErrorKind = MysqlErrorKind.Internal
+	pub code: U16 = 0 as U16
+	pub sqlState: String = ""
+	pub message: String
+}
+
+def MysqlError {
+	/// Constructs a structured `MysqlError` with the given `kind` and `message`.
+	pub fun New(kind: MysqlErrorKind, message: String) -> MysqlError {
+		MysqlError{
+			kind: kind
+			code: 0 as U16
+			sqlState: ""
+			message: message
+		}
+	}
+
+	/// Constructs a client-side protocol/transport error (`code = 0`).
+	pub fun Client(message: String) -> MysqlError {
+		MysqlError{
+			kind: .Protocol
+			code: 0 as U16
+			sqlState: ""
+			message: message
+		}
+	}
+
+	/// Constructs a server error from a parsed `ErrPacket`.
+	pub fun FromErrPacket(err: ErrPacket) -> MysqlError {
+		MysqlError{
+			kind: .Server
+			code: err.errorCode
+			sqlState: err.sqlState
+			message: err.message
+		}
+	}
+
+	/// Returns `true` if this error originated from a MySQL server `ERR_Packet`.
+	pub fun IsServerError(self) -> Bool {
+		self.code != 0 as U16
+	}
+}
+
+def MysqlError: Eq, ToString {
+	pub fun Eq(self, other: MysqlError) -> Bool {
+		self.kind == other.kind && self.code == other.code && self.sqlState == other.sqlState && self.message == other.message
+	}
+
+	/// Formats this error as a human-readable message.
+	pub fun ToString(self) -> String {
+		if self.code == 0 as U16 { return self.kind.ToString() + ": " + self.message }
+		if self.sqlState.Len() > 0 {
+			return "ERROR " + FormatU64(self.code as U64) + " (" + self.sqlState + "): " + self.message
+		}
+		"ERROR " + FormatU64(self.code as U64) + ": " + self.message
+	}
+}

@@ -236,98 +236,98 @@ def MysqlRow {
 
 	/// Returns column `idx` as a `String`.
 
-	fun RequireValue(self, idx: I64) -> MysqlValue ! String {
+	fun RequireValue(self, idx: I64) -> MysqlValue ! MysqlError {
 		if idx < 0 || idx >= self.values.Len() {
-			return .Err("mysql: column index out of bounds")
+			return .Err(MysqlError.New(.InvalidInput, "mysql: column index out of bounds"))
 		}
 		.Ok(self.values[idx])
 	}
 
-	fun ResolveName(self, name: String) -> I64 ! String {
+	fun ResolveName(self, name: String) -> I64 ! MysqlError {
 		match self.ColumnIndex(name) {
 			.Some(idx) => .Ok(idx)
-			.None => .Err("mysql: column not found: " + name)
+			.None => .Err(MysqlError.New(.InvalidInput, "mysql: column not found: " + name))
 		}
 	}
 
-	pub fun GetString(self, idx: I64) -> String ! String {
+	pub fun GetString(self, idx: I64) -> String ! MysqlError {
 		let v = try self.RequireValue(idx)
 		v.AsString()
 	}
 
 	/// Returns column `name` as a `String`.
 
-	pub fun GetStringByName(self, name: String) -> String ! String {
+	pub fun GetStringByName(self, name: String) -> String ! MysqlError {
 		let idx = try self.ResolveName(name)
 		self.GetString(idx)
 	}
 
 	/// Returns column `idx` as a signed `I64`.
 
-	pub fun GetI64(self, idx: I64) -> I64 ! String {
+	pub fun GetI64(self, idx: I64) -> I64 ! MysqlError {
 		let v = try self.RequireValue(idx)
 		v.AsI64()
 	}
 
 	/// Returns column `name` as a signed `I64`.
 
-	pub fun GetI64ByName(self, name: String) -> I64 ! String {
+	pub fun GetI64ByName(self, name: String) -> I64 ! MysqlError {
 		let idx = try self.ResolveName(name)
 		self.GetI64(idx)
 	}
 
 	/// Returns column `idx` as an unsigned `U64`.
 
-	pub fun GetU64(self, idx: I64) -> U64 ! String {
+	pub fun GetU64(self, idx: I64) -> U64 ! MysqlError {
 		let v = try self.RequireValue(idx)
 		v.AsU64()
 	}
 
 	/// Returns column `name` as an unsigned `U64`.
 
-	pub fun GetU64ByName(self, name: String) -> U64 ! String {
+	pub fun GetU64ByName(self, name: String) -> U64 ! MysqlError {
 		let idx = try self.ResolveName(name)
 		self.GetU64(idx)
 	}
 
 	/// Returns column `idx` as an `F64`.
 
-	pub fun GetF64(self, idx: I64) -> F64 ! String {
+	pub fun GetF64(self, idx: I64) -> F64 ! MysqlError {
 		let v = try self.RequireValue(idx)
 		v.AsF64()
 	}
 
 	/// Returns column `name` as an `F64`.
 
-	pub fun GetF64ByName(self, name: String) -> F64 ! String {
+	pub fun GetF64ByName(self, name: String) -> F64 ! MysqlError {
 		let idx = try self.ResolveName(name)
 		self.GetF64(idx)
 	}
 
 	/// Returns column `idx` as a `Bool`.
 
-	pub fun GetBool(self, idx: I64) -> Bool ! String {
+	pub fun GetBool(self, idx: I64) -> Bool ! MysqlError {
 		let v = try self.RequireValue(idx)
 		v.AsBool()
 	}
 
 	/// Returns column `name` as a `Bool`.
 
-	pub fun GetBoolByName(self, name: String) -> Bool ! String {
+	pub fun GetBoolByName(self, name: String) -> Bool ! MysqlError {
 		let idx = try self.ResolveName(name)
 		self.GetBool(idx)
 	}
 
 	/// Returns column `idx` as raw `List[U8]` bytes.
 
-	pub fun GetBytes(self, idx: I64) -> List[U8] ! String {
+	pub fun GetBytes(self, idx: I64) -> List[U8] ! MysqlError {
 		let v = try self.RequireValue(idx)
 		v.AsBytes()
 	}
 
 	/// Returns column `name` as raw `List[U8]` bytes.
 
-	pub fun GetBytesByName(self, name: String) -> List[U8] ! String {
+	pub fun GetBytesByName(self, name: String) -> List[U8] ! MysqlError {
 		let idx = try self.ResolveName(name)
 		self.GetBytes(idx)
 	}
@@ -460,9 +460,9 @@ fun IndexOfByte(s: String, target: U8, from: I64) -> I64 {
 	-1
 }
 
-fun UrlDecodeString(s: String) -> String ! String {
+fun UrlDecodeString(s: String) -> String ! MysqlError {
 	match encoding.UrlDecode(s) {
 		.Ok(bytes) => .Ok(String.FromBytes(bytes.AsSlice()))
-		.Err(e) => .Err(e.ToString())
+		.Err(e) => .Err(MysqlError.New(.InvalidConfig, e.ToString()))
 	}
 }

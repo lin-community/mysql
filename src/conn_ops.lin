@@ -1,5 +1,6 @@
 @file:When(BuildTarget.HAS_NET)
 
+import std.io
 import std.net
 
 import std.rand
@@ -8,11 +9,27 @@ import std.time
 
 import tls
 
+fun MapTlsErrorKind(kind: tls.TlsErrorKind) -> MysqlErrorKind {
+	match kind {
+		.InvalidConfig => .InvalidConfig
+		.HandshakeFailed => .Auth
+		.CertificateInvalid => .Auth
+		.AlertReceived => .Protocol
+		.RecordError => .Protocol
+		.Timeout => .Timeout
+		.Io => .Io
+		.Closed => .Closed
+	}
+}
+
 def MysqlConn {
 	fun SendAllRaw(var self, data: List[U8]) -> Unit ! MysqlError {
 		match self.stream.WriteAll(data.AsSlice()) {
 			.Ok(_) => .Ok(.())
-			.Err(e) => .Err(MysqlError.Client("mysql: tcp send error: " + e.ToString()))
+			.Err(e) => {
+				let kind = if e.kind == io.IoErrorKind.TimedOut { MysqlErrorKind.Timeout } else { MysqlErrorKind.Io }
+				.Err(MysqlError.New(kind, "mysql: tcp send error: " + e.ToString()))
+			}
 		}
 	}
 
@@ -71,10 +88,13 @@ def MysqlConn {
 				match self.stream.ReadInto(self.rxBuf, maxRead) {
 					.Ok(got) => {
 						if got == 0 {
-							return .Err(MysqlError.Client("mysql: unexpected EOF from server"))
+							return .Err(MysqlError.New(.Closed, "mysql: unexpected EOF from server"))
 						}
 					}
-					.Err(e) => return .Err(MysqlError.Client("mysql: tcp recv error: " + e.ToString()))
+					.Err(e) => {
+						let kind = if e.kind == io.IoErrorKind.TimedOut { MysqlErrorKind.Timeout } else { MysqlErrorKind.Io }
+						return .Err(MysqlError.New(kind, "mysql: tcp recv error: " + e.ToString()))
+					}
 				}
 			}
 		}
@@ -109,15 +129,15 @@ def MysqlConn {
 			let len = hdr[0] as I64 | hdr[1] as I64 << 8 | hdr[2] as I64 << 16
 			let gotSeq = hdr[3]
 			if gotSeq != self.nextSeq {
-				return .Err(MysqlError.Client("mysql: out-of-order packet sequence: expected " + FormatI64(self.nextSeq as I64) + ", got " + FormatI64(gotSeq as I64)))
+				return .Err(MysqlError.New(.Protocol, "mysql: out-of-order packet sequence: expected " + FormatI64(self.nextSeq as I64) + ", got " + FormatI64(gotSeq as I64)))
 			}
 			if len > boundary {
-				return .Err(MysqlError.Client("mysql: invalid packet length " + FormatI64(len) + " (limit " + FormatI64(boundary) + ")"))
+				return .Err(MysqlError.New(.LimitExceeded, "mysql: invalid packet length " + FormatI64(len) + " (limit " + FormatI64(boundary) + ")"))
 			}
 			if full.Len() + len > limit {
 				self.closed = true
 				self.stream.Close()
-				return .Err(MysqlError.Client("mysql: response payload exceeds maximum size of " + FormatI64(limit) + " bytes"))
+				return .Err(MysqlError.New(.LimitExceeded, "mysql: response payload exceeds maximum size of " + FormatI64(limit) + " bytes"))
 			}
 			lastSeq = gotSeq
 			self.nextSeq = (gotSeq as I64 + 1 & 0xFF) as U8
@@ -147,7 +167,7 @@ def MysqlConn {
 	fun UpgradeTls(var self, cfg: MysqlConfig) -> Unit ! MysqlError {
 		let tcp = match self.stream {
 			.Plain(s) => s
-			.Tls(_) => return .Err(MysqlError.Client("mysql: tls: connection is already encrypted"))
+			.Tls(_) => return .Err(MysqlError.New(.Protocol, "mysql: tls: connection is already encrypted"))
 		}
 		var tlsCfg = tls.TlsClientConfig.Default()
 		if cfg.timeoutMs > 0 {
@@ -155,12 +175,12 @@ def MysqlConn {
 			tlsCfg.writeTimeoutMs = cfg.timeoutMs
 		}
 		if cfg.rootCaPem.Len() > 0 {
-			match tlsCfg.AddRootCaPem(cfg.rootCaPem) {
+			match tlsCfg.AddRootCaPemTyped(cfg.rootCaPem) {
 				.Ok(_) => {}
 				.Err(e) => {
 					var t = tcp
 					t.Close()
-					return .Err(MysqlError.Client("mysql: tls: invalid root CA PEM: " + e))
+					return .Err(MysqlError.New(.InvalidConfig, "mysql: tls: invalid root CA PEM: " + e.ToString()))
 				}
 			}
 		}
@@ -171,12 +191,12 @@ def MysqlConn {
 		if serverName.Len() == 0 {
 			var t = tcp
 			t.Close()
-			return .Err(MysqlError.Client("mysql: tls: server name must not be empty"))
+			return .Err(MysqlError.New(.InvalidConfig, "mysql: tls: server name must not be empty"))
 		}
 		tlsCfg.serverName = serverName
 		// Certificate and hostname verification stay enabled by default; never
 		// silently fall back to plaintext if the TLS 1.3 handshake fails.
-		match tls.TlsClient.Handshake(tcp, serverName, tlsCfg) {
+		match tls.TlsClient.HandshakeTyped(tcp, serverName, tlsCfg) {
 			.Ok(stream) => {
 				self.stream = Transport.Tls(stream)
 				.Ok(.())
@@ -184,7 +204,7 @@ def MysqlConn {
 			.Err(e) => {
 				var t = tcp
 				t.Close()
-				.Err(MysqlError.Client("mysql: tls handshake failed: " + e))
+				.Err(MysqlError.New(MapTlsErrorKind(e.kind), "mysql: tls handshake failed: " + e.ToString()))
 			}
 		}
 	}
@@ -198,10 +218,7 @@ def MysqlConn {
 		if initPkt.Len() > 0 && initPkt[0] == 0xFF as U8 {
 			return .Err(ParseServerErr(initPkt))
 		}
-		let hs = match ParseInitialHandshakeV10(initPkt) {
-			.Ok(h) => h
-			.Err(e) => return .Err(MysqlError.Client(e))
-		}
+		let hs = try ParseInitialHandshakeV10(initPkt)
 
 		self.serverVersion = hs.serverVersion
 		self.connectionId = hs.connectionId
@@ -215,7 +232,7 @@ def MysqlConn {
 		var respSeq = (initSeq as I64 + 1 & 0xFF) as U8
 		if cfg.tlsEnabled {
 			if hs.capabilityFlags & CLIENT_SSL == 0 as U32 {
-				return .Err(MysqlError.Client("mysql: tls: server does not advertise CLIENT_SSL; refusing plaintext downgrade"))
+				return .Err(MysqlError.New(.Protocol, "mysql: tls: server does not advertise CLIENT_SSL; refusing plaintext downgrade"))
 			}
 			clientCaps = clientCaps | CLIENT_SSL
 			// MySQL protocol v10 TLS upgrade: SSLRequest packet (plaintext) followed by
@@ -260,7 +277,7 @@ def MysqlConn {
 			let nextSeq = (srvSeq as I64 + 1 & 0xFF) as U8
 
 			if pkt.Len() == 0 {
-				return .Err(MysqlError.Client("mysql: auth: empty packet from server"))
+				return .Err(MysqlError.New(.Auth, "mysql: auth: empty packet from server"))
 			}
 			let tag = pkt[0]
 			if tag == 0x00 as U8 {
@@ -273,10 +290,7 @@ def MysqlConn {
 			if tag == 0xFF as U8 { return .Err(ParseServerErr(pkt)) }
 			if tag == 0xFE as U8 {
 				// AuthSwitchRequest
-				let sw = match ParseAuthSwitchRequest(pkt) {
-					.Ok(s) => s
-					.Err(e) => return .Err(MysqlError.Client(e))
-				}
+				let sw = try ParseAuthSwitchRequest(pkt)
 				activePlugin = sw.pluginName
 				activeNonce = sw.authPluginData
 				let switchResp = try ComputePluginAuthResponse(activePlugin, cfg.password, activeNonce)
@@ -285,10 +299,7 @@ def MysqlConn {
 			}
 			if tag == 0x01 as U8 {
 				// AuthMoreData
-				let more = match ParseAuthMoreData(pkt) {
-					.Ok(m) => m
-					.Err(e) => return .Err(MysqlError.Client(e))
-				}
+				let more = try ParseAuthMoreData(pkt)
 				if activePlugin == AUTH_PLUGIN_CACHING_SHA2 {
 					if more.data.Len() == 1 && more.data[0] == CACHING_SHA2_FAST_AUTH_SUCCESS {
 						// Server immediately follows with OK_Packet on next read.
@@ -306,7 +317,7 @@ def MysqlConn {
 						// Plaintext TCP full-auth would fetch an unverified RSA public key from the
 						// server, enabling MITM key substitution; require explicit opt-in.
 						if !cfg.allowPublicKeyRetrieval {
-							return .Err(MysqlError.Client("mysql: auth: caching_sha2_password full authentication over plaintext TCP requires RSA public key retrieval, which is disabled by default; enable TLS or explicitly set allowPublicKeyRetrieval=true"))
+							return .Err(MysqlError.New(.Auth, "mysql: auth: caching_sha2_password full authentication over plaintext TCP requires RSA public key retrieval, which is disabled by default; enable TLS or explicitly set allowPublicKeyRetrieval=true"))
 						}
 						// Request server RSA public key for plaintext TCP full-auth.
 						let reqKey: List[U8] = [CACHING_SHA2_REQUEST_PUBLIC_KEY]
@@ -315,40 +326,34 @@ def MysqlConn {
 						let keyPkt = keyRes.0
 						let keySeq = keyRes.1
 						if keyPkt.Len() == 0 {
-							return .Err(MysqlError.Client("mysql: auth: empty RSA public key packet"))
+							return .Err(MysqlError.New(.Auth, "mysql: auth: empty RSA public key packet"))
 						}
 						if keyPkt[0] == 0xFF as U8 { return .Err(ParseServerErr(keyPkt)) }
-						let keyMore = match ParseAuthMoreData(keyPkt) {
-							.Ok(m) => m
-							.Err(e) => return .Err(MysqlError.Client(e))
-						}
+						let keyMore = try ParseAuthMoreData(keyPkt)
 						let pem = BytesToString(keyMore.data)
 						let seed = try GenerateOaepSeed20()
-						let encrypted = match EncryptCachingSha2PasswordWithSeed(pem, cfg.password, activeNonce, seed) {
-							.Ok(c) => c
-							.Err(e) => return .Err(MysqlError.Client(e))
-						}
+						let encrypted = try EncryptCachingSha2PasswordWithSeed(pem, cfg.password, activeNonce, seed)
 						let encSeq = (keySeq as I64 + 1 & 0xFF) as U8
 						_ = try self.SendPayload(encrypted, encSeq)
 						continue
 					}
 				}
-				return .Err(MysqlError.Client("mysql: auth: unexpected AuthMoreData for plugin '" + activePlugin + "'"))
+				return .Err(MysqlError.New(.Auth, "mysql: auth: unexpected AuthMoreData for plugin '" + activePlugin + "'"))
 			}
-			return .Err(MysqlError.Client("mysql: auth: unexpected packet header during authentication"))
+			return .Err(MysqlError.New(.Auth, "mysql: auth: unexpected packet header during authentication"))
 		}
-		.Err(MysqlError.Client("mysql: auth: exceeded maximum authentication rounds"))
+		.Err(MysqlError.New(.Auth, "mysql: auth: exceeded maximum authentication rounds"))
 	}
 
 	fun ReadExpectedEof(var self) -> Unit ! MysqlError {
 		let pktRes = try self.RecvPayload()
 		let pkt = pktRes.0
 		if pkt.Len() == 0 {
-			return .Err(MysqlError.Client("mysql: expected EOF packet, got empty"))
+			return .Err(MysqlError.New(.Protocol, "mysql: expected EOF packet, got empty"))
 		}
 		if pkt[0] == 0xFF as U8 { return .Err(ParseServerErr(pkt)) }
 		if pkt[0] != 0xFE as U8 {
-			return .Err(MysqlError.Client("mysql: expected EOF packet (0xFE)"))
+			return .Err(MysqlError.New(.Protocol, "mysql: expected EOF packet (0xFE)"))
 		}
 		if let .Ok(eof) = ParseEofPacket(pkt) {
 			self.UpdateStatusFlags(eof.statusFlags)
@@ -378,21 +383,15 @@ def MysqlConn {
 		let firstRes = try self.RecvPayload()
 		let pkt = firstRes.0
 		if pkt.Len() == 0 {
-			return .Err(MysqlError.Client("mysql: empty response packet while draining multi-result"))
+			return .Err(MysqlError.New(.Protocol, "mysql: empty response packet while draining multi-result"))
 		}
 		if pkt[0] == 0xFF as U8 { return .Err(ParseServerErr(pkt)) }
 		if pkt[0] == 0x00 as U8 {
-			let ok = match ParseOkPacket(pkt, true) {
-				.Ok(o) => o
-				.Err(e) => return .Err(MysqlError.Client(e))
-			}
+			let ok = try ParseOkPacket(pkt, true)
 			self.UpdateStatusFlags(ok.statusFlags)
 			return .Ok(ok.statusFlags)
 		}
-		let colCountRes = match ReadLenEncInt(pkt, 0) {
-			.Ok(r) => r
-			.Err(e) => return .Err(MysqlError.Client(e))
-		}
+		let colCountRes = try ReadLenEncInt(pkt, 0)
 		let colCount = colCountRes.0 as I64
 		var i: I64 = 0
 		for i < colCount {
@@ -406,7 +405,7 @@ def MysqlConn {
 			let rowRes = try self.RecvPayload()
 			let rp = rowRes.0
 			if rp.Len() == 0 {
-				return .Err(MysqlError.Client("mysql: empty packet while draining rows"))
+				return .Err(MysqlError.New(.Protocol, "mysql: empty packet while draining rows"))
 			}
 			if rp[0] == 0xFF as U8 { return .Err(ParseServerErr(rp)) }
 			if self.IsRowTerminator(rp) {
@@ -430,14 +429,11 @@ def MysqlConn {
 		let firstRes = try self.RecvPayload()
 		let pkt = firstRes.0
 		if pkt.Len() == 0 {
-			return .Err(MysqlError.Client("mysql: empty response packet"))
+			return .Err(MysqlError.New(.Protocol, "mysql: empty response packet"))
 		}
 		if pkt[0] == 0xFF as U8 { return .Err(ParseServerErr(pkt)) }
 		if pkt[0] == 0x00 as U8 {
-			let ok = match ParseOkPacket(pkt, true) {
-				.Ok(o) => o
-				.Err(e) => return .Err(MysqlError.Client(e))
-			}
+			let ok = try ParseOkPacket(pkt, true)
 			self.UpdateStatusFlags(ok.statusFlags)
 			try self.DrainMoreResults(ok.statusFlags)
 			return .Ok(ExecResult{
@@ -449,13 +445,10 @@ def MysqlConn {
 			})
 		}
 		if pkt[0] == 0xFB as U8 {
-			return .Err(MysqlError.Client("mysql: LOCAL INFILE is not supported"))
+			return .Err(MysqlError.New(.Unsupported, "mysql: LOCAL INFILE is not supported"))
 		}
 		// Unexpected result set for Exec: drain columns, rows, and any additional result sets.
-		let colCountRes = match ReadLenEncInt(pkt, 0) {
-			.Ok(r) => r
-			.Err(e) => return .Err(MysqlError.Client(e))
-		}
+		let colCountRes = try ReadLenEncInt(pkt, 0)
 		let colCount = colCountRes.0 as I64
 		var i: I64 = 0
 		for i < colCount {
@@ -470,7 +463,7 @@ def MysqlConn {
 			let rowRes = try self.RecvPayload()
 			let rp = rowRes.0
 			if rp.Len() == 0 {
-				return .Err(MysqlError.Client("mysql: empty packet while draining rows"))
+				return .Err(MysqlError.New(.Protocol, "mysql: empty packet while draining rows"))
 			}
 			if rp[0] == 0xFF as U8 { return .Err(ParseServerErr(rp)) }
 			if self.IsRowTerminator(rp) {

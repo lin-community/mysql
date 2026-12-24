@@ -1,6 +1,6 @@
 [package]
 name = "mysql"
-version = "0.1.8"
+version = "0.2.0"
 lin = ">=0.21.0"
 entry = "src"
 description = "Pure-Lin MySQL wire protocol client with TLS 1.3 (CLIENT_SSL), mysql_native_password, caching_sha2_password (fast-auth + RSA-OAEP full-auth), prepared statements, transactions, and connection pooling."
@@ -8,4 +8,4 @@ description_zh = "纯 Lin 实现的 MySQL 客户端协议库，支持 TLS 1.3（
 license = "Apache-2.0"
 
 [dependencies]
-"lin-community/tls" = ">=0.2.0"
+"lin-community/tls" = ">=0.3.6"

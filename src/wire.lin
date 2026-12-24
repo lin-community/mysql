@@ -472,36 +472,36 @@ pub fun WriteU64Le(out: List[U8], v: U64) {
 }
 
 /// Reads a 16-bit unsigned little-endian integer from `buf` at `pos`.
-pub fun ReadU16Le(buf: List[U8], pos: I64) -> U16 ! String {
+pub fun ReadU16Le(buf: List[U8], pos: I64) -> U16 ! MysqlError {
 	if pos < 0 || pos + 2 > buf.Len() {
-		return .Err("mysql: wire: unexpected EOF reading U16")
+		return .Err(MysqlError.New(.Protocol, "mysql: wire: unexpected EOF reading U16"))
 	}
 	let v = buf[pos] as U64 | buf[pos + 1] as U64 << 8 as U64
 	.Ok(v as U16)
 }
 
 /// Reads a 24-bit unsigned little-endian integer from `buf` at `pos`.
-pub fun ReadU24Le(buf: List[U8], pos: I64) -> U32 ! String {
+pub fun ReadU24Le(buf: List[U8], pos: I64) -> U32 ! MysqlError {
 	if pos < 0 || pos + 3 > buf.Len() {
-		return .Err("mysql: wire: unexpected EOF reading U24")
+		return .Err(MysqlError.New(.Protocol, "mysql: wire: unexpected EOF reading U24"))
 	}
 	let v = buf[pos] as U64 | buf[pos + 1] as U64 << 8 as U64 | buf[pos + 2] as U64 << 16 as U64
 	.Ok(v as U32)
 }
 
 /// Reads a 32-bit unsigned little-endian integer from `buf` at `pos`.
-pub fun ReadU32Le(buf: List[U8], pos: I64) -> U32 ! String {
+pub fun ReadU32Le(buf: List[U8], pos: I64) -> U32 ! MysqlError {
 	if pos < 0 || pos + 4 > buf.Len() {
-		return .Err("mysql: wire: unexpected EOF reading U32")
+		return .Err(MysqlError.New(.Protocol, "mysql: wire: unexpected EOF reading U32"))
 	}
 	let v = buf[pos] as U64 | buf[pos + 1] as U64 << 8 as U64 | buf[pos + 2] as U64 << 16 as U64 | buf[pos + 3] as U64 << 24 as U64
 	.Ok(v as U32)
 }
 
 /// Reads a 64-bit unsigned little-endian integer from `buf` at `pos`.
-pub fun ReadU64Le(buf: List[U8], pos: I64) -> U64 ! String {
+pub fun ReadU64Le(buf: List[U8], pos: I64) -> U64 ! MysqlError {
 	if pos < 0 || pos + 8 > buf.Len() {
-		return .Err("mysql: wire: unexpected EOF reading U64")
+		return .Err(MysqlError.New(.Protocol, "mysql: wire: unexpected EOF reading U64"))
 	}
 	var v: U64 = 0 as U64
 	var i: I64 = 0

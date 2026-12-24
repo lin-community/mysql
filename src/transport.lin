@@ -37,7 +37,7 @@ def Transport {
 			}
 			.Tls(s) => {
 				var stream = s
-				let res: I64 ! io.IoError = match stream.Read(max) {
+				let res: I64 ! io.IoError = match stream.ReadTyped(max) {
 					.Ok(chunk) => {
 						if chunk.Len() == 0 {
 							.Ok(0)
@@ -46,7 +46,14 @@ def Transport {
 							.Ok(chunk.Len())
 						}
 					}
-					.Err(msg) => .Err(io.IoError.New(.Other, msg))
+					.Err(err) => {
+						let ioKind = match err.kind {
+							.Timeout => io.IoErrorKind.TimedOut
+							.Closed => io.IoErrorKind.UnexpectedEof
+							_ => io.IoErrorKind.Other
+						}
+						.Err(io.IoError.New(ioKind, err.ToString()))
+					}
 				}
 				*self = Transport.Tls(stream)
 				res
@@ -78,9 +85,16 @@ def Transport {
 				var stream = s
 				let payload: List[U8] = List[U8].WithCapacity(data.Len())
 				payload.AppendSlice(data)
-				let res: Unit ! io.IoError = match stream.WriteAll(payload) {
+				let res: Unit ! io.IoError = match stream.WriteAllTyped(payload) {
 					.Ok(_) => .Ok(.())
-					.Err(msg) => .Err(io.IoError.New(.Other, msg))
+					.Err(err) => {
+						let ioKind = match err.kind {
+							.Timeout => io.IoErrorKind.TimedOut
+							.Closed => io.IoErrorKind.BrokenPipe
+							_ => io.IoErrorKind.Other
+						}
+						.Err(io.IoError.New(ioKind, err.ToString()))
+					}
 				}
 				*self = Transport.Tls(stream)
 				res

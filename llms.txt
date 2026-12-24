@@ -38,10 +38,10 @@ Pure-Lin MySQL authentication primitives: FIPS 180-4 SHA-1, `mysql_native_passwo
 - `pub fun BigUintMod(a: BigUint, m: BigUint) -> BigUint` — Computes `a mod m`. Returns `0` if `m == 0`.
 - `pub fun BigUintModPow(base: BigUint, exp: BigUint, modulus: BigUint) -> BigUint` — Computes modular exponentiation `(base ^ exp) mod modulus`.
 - `pub struct RsaPublicKey { pub modulus: List[U8] pub exponent: List[U8] }` — Parsed RSA public key consisting of big-endian unsigned modulus `n` and public exponent `e`.
-- `pub fun ParseRsaPublicKeyPem(pem: String) -> Result[RsaPublicKey,String]` — Parses a PEM-encoded RSA public key in either X.509 SPKI (`BEGIN PUBLIC KEY`) or
+- `pub fun ParseRsaPublicKeyPem(pem: String) -> Result[RsaPublicKey,MysqlError]` — Parses a PEM-encoded RSA public key in either X.509 SPKI (`BEGIN PUBLIC KEY`) or
 - `pub fun Mgf1Sha1(seed: List[U8], maskLen: I64) -> List[U8]` — RFC 8017 Appendix B.2.1 MGF1 mask generation function backed by SHA-1.
-- `pub fun RsaOaepSha1EncryptWithSeed(pubKey: RsaPublicKey, message: List[U8], seed: List[U8]) -> Result[List[U8],String]` — Encrypts `message` under `pubKey` using RFC 8017 RSAES-OAEP with SHA-1, MGF1-SHA1,
-- `pub fun EncryptCachingSha2PasswordWithSeed(pubKeyPem: String, password: String, nonce: List[U8], seed: List[U8]) -> Result[List[U8],String]` — Encrypts `XOR(password || 0x00, nonce)` with the MySQL server's PEM RSA public key using
+- `pub fun RsaOaepSha1EncryptWithSeed(pubKey: RsaPublicKey, message: List[U8], seed: List[U8]) -> Result[List[U8],MysqlError]` — Encrypts `message` under `pubKey` using RFC 8017 RSAES-OAEP with SHA-1, MGF1-SHA1,
+- `pub fun EncryptCachingSha2PasswordWithSeed(pubKeyPem: String, password: String, nonce: List[U8], seed: List[U8]) -> Result[List[U8],MysqlError]` — Encrypts `XOR(password || 0x00, nonce)` with the MySQL server's PEM RSA public key using
 - `pub struct MysqlConn { /* private fields */ }`
 - `pub fun MysqlConn.Connect(cfg: MysqlConfig) -> Result[MysqlConn,MysqlError]` — An active TCP connection to a MySQL server speaking protocol v10 / 4.1+.
 - `pub fun MysqlConn.ConnectWithMaxPayload(cfg: MysqlConfig, maxPayloadBytes: I64) -> Result[MysqlConn,MysqlError]` — Connects and authenticates with an explicit cumulative response payload limit.
@@ -66,37 +66,47 @@ Pure-Lin MySQL authentication primitives: FIPS 180-4 SHA-1, `mysql_native_passwo
 - `pub fun MysqlConn.Begin(var self) -> Result[Unit,MysqlError]` — Starts a SQL transaction (`START TRANSACTION`).
 - `pub fun MysqlConn.Commit(var self) -> Result[Unit,MysqlError]` — Commits the current SQL transaction (`COMMIT`).
 - `pub fun MysqlConn.Rollback(var self) -> Result[Unit,MysqlError]` — Rolls back the current SQL transaction (`ROLLBACK`).
-- `pub fun ParseDsn(dsn: String) -> Result[MysqlConfig,String]` — Parses a `mysql://[user[:password]@]host[:port][/database][?charset=...&timeout=...]` DSN.
-- `pub fun ReadLenEncInt(buf: List[U8], pos: I64) -> Result[AnonPos(U64,I64),String]` — Reads a MySQL length-encoded integer (`lenenc_int`) starting at `pos`, returning `(value, nextPos)`.
+- `pub fun ParseDsn(dsn: String) -> Result[MysqlConfig,MysqlError]` — Parses a `mysql://[user[:password]@]host[:port][/database][?charset=...&timeout=...]` DSN.
+- `pub enum MysqlErrorKind { InvalidInput InvalidConfig Protocol Auth Crypto Server LimitExceeded Timeout Io Closed Unsupported Internal }` — Category of an error returned by `mysql` client, pool, or codec operations.
+- `pub fun MysqlErrorKind.Eq(self, other: MysqlErrorKind) -> Bool`
+- `pub fun MysqlErrorKind.ToString(self) -> String`
+- `pub struct MysqlError { pub kind: MysqlErrorKind pub code: U16 pub sqlState: String pub message: String }` — Error returned by MySQL client, pool, and codec operations (preserving server `ERR_Packet` code & SQLSTATE).
+- `pub fun MysqlError.New(kind: MysqlErrorKind, message: String) -> MysqlError` — Constructs a structured `MysqlError` with the given `kind` and `message`.
+- `pub fun MysqlError.Client(message: String) -> MysqlError` — Constructs a client-side protocol/transport error (`code = 0`).
+- `pub fun MysqlError.FromErrPacket(err: ErrPacket) -> MysqlError` — Constructs a server error from a parsed `ErrPacket`.
+- `pub fun MysqlError.IsServerError(self) -> Bool` — Returns `true` if this error originated from a MySQL server `ERR_Packet`.
+- `pub fun MysqlError.Eq(self, other: MysqlError) -> Bool`
+- `pub fun MysqlError.ToString(self) -> String` — Formats this error as a human-readable message.
+- `pub fun ReadLenEncInt(buf: List[U8], pos: I64) -> Result[AnonPos(U64,I64),MysqlError]` — Reads a MySQL length-encoded integer (`lenenc_int`) starting at `pos`, returning `(value, nextPos)`.
 - `pub fun WriteLenEncBytes(out: List[U8], data: List[U8])` — Appends a length-encoded byte sequence (`lenenc_str`) to `out`.
 - `pub fun WriteLenEncString(out: List[U8], s: String)` — Appends a length-encoded string (`lenenc_str`) to `out`.
-- `pub fun ReadLenEncBytes(buf: List[U8], pos: I64) -> Result[AnonPos(List[U8],I64),String]` — Reads a length-encoded byte sequence (`lenenc_str`) at `pos`, returning `(bytes, nextPos)`.
-- `pub fun ReadLenEncString(buf: List[U8], pos: I64) -> Result[AnonPos(String,I64),String]` — Reads a length-encoded UTF-8/ASCII string at `pos`, returning `(str, nextPos)`.
-- `pub fun ReadNulString(buf: List[U8], pos: I64) -> Result[AnonPos(String,I64),String]` — Reads a NUL-terminated string starting at `pos`, returning `(str, nextPosAfterNul)`.
+- `pub fun ReadLenEncBytes(buf: List[U8], pos: I64) -> Result[AnonPos(List[U8],I64),MysqlError]` — Reads a length-encoded byte sequence (`lenenc_str`) at `pos`, returning `(bytes, nextPos)`.
+- `pub fun ReadLenEncString(buf: List[U8], pos: I64) -> Result[AnonPos(String,I64),MysqlError]` — Reads a length-encoded UTF-8/ASCII string at `pos`, returning `(str, nextPos)`.
+- `pub fun ReadNulString(buf: List[U8], pos: I64) -> Result[AnonPos(String,I64),MysqlError]` — Reads a NUL-terminated string starting at `pos`, returning `(str, nextPosAfterNul)`.
 - `pub struct PacketFrame { pub sequenceId: U8 pub payload: List[U8] }` — A single raw MySQL wire packet frame (`3-byte LE length + 1-byte sequenceId + payload`).
 - `pub fun EncodePacketWithMaxChunk(payload: List[U8], startSeqId: U8, maxChunk: I64) -> List[U8]` — Encodes `payload` into one or more framed MySQL packets splitting at `maxChunk` bytes
 - `pub fun EncodePacket(payload: List[U8], startSeqId: U8) -> List[U8]` — Encodes `payload` into framed MySQL packet(s) starting at `startSeqId` (splitting at 16 MiB - 1).
-- `pub fun DecodeSinglePacket(buf: List[U8], pos: I64) -> Result[AnonPos(PacketFrame,I64),String]` — Decodes a single raw 4-byte-header packet frame from `buf` at `pos`, returning `(frame, nextPos)`.
-- `pub fun DecodePacketPayloadWithMaxChunk(buf: List[U8], pos: I64, maxChunk: I64) -> Result[AnonPos(List[U8],U8,I64),String]` — Reassembles a logical MySQL packet payload (possibly split across multiple `maxChunk`-byte frames),
-- `pub fun DecodePacketPayload(buf: List[U8], pos: I64) -> Result[AnonPos(List[U8],U8,I64),String]` — Reassembles a logical MySQL packet payload using the standard `MAX_PACKET_LEN` (16 MiB - 1) boundary.
+- `pub fun DecodeSinglePacket(buf: List[U8], pos: I64) -> Result[AnonPos(PacketFrame,I64),MysqlError]` — Decodes a single raw 4-byte-header packet frame from `buf` at `pos`, returning `(frame, nextPos)`.
+- `pub fun DecodePacketPayloadWithMaxChunk(buf: List[U8], pos: I64, maxChunk: I64) -> Result[AnonPos(List[U8],U8,I64),MysqlError]` — Reassembles a logical MySQL packet payload (possibly split across multiple `maxChunk`-byte frames),
+- `pub fun DecodePacketPayload(buf: List[U8], pos: I64) -> Result[AnonPos(List[U8],U8,I64),MysqlError]` — Reassembles a logical MySQL packet payload using the standard `MAX_PACKET_LEN` (16 MiB - 1) boundary.
 - `pub struct InitialHandshakeV10 { pub protocolVersion: U8 pub serverVersion: String pub connectionId: U32 pub authPluginData: List[U8] pub capabilityFlags: U32 pub characterSet: U8 pub statusFlags: U16 pub authPluginName: String }` — Parsed MySQL `Protocol::HandshakeV10` initial greeting sent by the server.
-- `pub fun ParseInitialHandshakeV10(payload: List[U8]) -> Result[InitialHandshakeV10,String]` — Parses a server `Protocol::HandshakeV10` packet payload.
+- `pub fun ParseInitialHandshakeV10(payload: List[U8]) -> Result[InitialHandshakeV10,MysqlError]` — Parses a server `Protocol::HandshakeV10` packet payload.
 - `pub struct HandshakeResponse41 { pub capabilityFlags: U32 pub maxPacketSize: U32 pub characterSet: U8 pub username: String pub authResponse: List[U8] pub database: String pub authPluginName: String }` — Client `Protocol::HandshakeResponse41` packet.
 - `pub fun EncodeHandshakeResponse41(resp: HandshakeResponse41) -> List[U8]` — Serializes a `HandshakeResponse41` payload ready for packet framing.
 - `pub struct AuthSwitchRequest { pub pluginName: String pub authPluginData: List[U8] }` — Parsed `Protocol::AuthSwitchRequest` (`0xFE`) packet.
-- `pub fun ParseAuthSwitchRequest(payload: List[U8]) -> Result[AuthSwitchRequest,String]` — Parses an `AuthSwitchRequest` payload starting with `0xFE`.
+- `pub fun ParseAuthSwitchRequest(payload: List[U8]) -> Result[AuthSwitchRequest,MysqlError]` — Parses an `AuthSwitchRequest` payload starting with `0xFE`.
 - `pub struct AuthMoreData { pub data: List[U8] }` — Parsed `Protocol::AuthMoreData` (`0x01`) packet.
-- `pub fun ParseAuthMoreData(payload: List[U8]) -> Result[AuthMoreData,String]` — Parses an `AuthMoreData` payload starting with `0x01`.
+- `pub fun ParseAuthMoreData(payload: List[U8]) -> Result[AuthMoreData,MysqlError]` — Parses an `AuthMoreData` payload starting with `0x01`.
 - `pub struct OkPacket { pub affectedRows: U64 pub lastInsertId: U64 pub statusFlags: U16 pub warnings: U16 pub info: String }` — Parsed MySQL `OK_Packet` (`0x00` or `0xFE` when `CLIENT_DEPRECATE_EOF` is active).
-- `pub fun ParseOkPacket(payload: List[U8], protocol41: Bool) -> Result[OkPacket,String]` — Parses an `OK_Packet` payload.
+- `pub fun ParseOkPacket(payload: List[U8], protocol41: Bool) -> Result[OkPacket,MysqlError]` — Parses an `OK_Packet` payload.
 - `pub struct ErrPacket { pub errorCode: U16 pub sqlState: String pub message: String }` — Parsed MySQL `ERR_Packet` (`0xFF`).
-- `pub fun ParseErrPacket(payload: List[U8], protocol41: Bool) -> Result[ErrPacket,String]` — Parses an `ERR_Packet` payload.
+- `pub fun ParseErrPacket(payload: List[U8], protocol41: Bool) -> Result[ErrPacket,MysqlError]` — Parses an `ERR_Packet` payload.
 - `pub struct EofPacket { pub warnings: U16 pub statusFlags: U16 }` — Parsed MySQL `EOF_Packet` (`0xFE`, 5 bytes).
-- `pub fun ParseEofPacket(payload: List[U8]) -> Result[EofPacket,String]` — Parses an `EOF_Packet` payload.
+- `pub fun ParseEofPacket(payload: List[U8]) -> Result[EofPacket,MysqlError]` — Parses an `EOF_Packet` payload.
 - `pub struct ColumnDefinition41 { pub catalog: String pub schema: String pub table: String pub orgTable: String pub name: String pub orgName: String pub characterSet: U16 pub columnLength: U32 pub columnType: U8 pub flags: U16 pub decimals: U8 }` — Parsed MySQL `Protocol::ColumnDefinition41` packet.
-- `pub fun ParseColumnDefinition41(payload: List[U8]) -> Result[ColumnDefinition41,String]` — Parses a `ColumnDefinition41` payload.
+- `pub fun ParseColumnDefinition41(payload: List[U8]) -> Result[ColumnDefinition41,MysqlError]` — Parses a `ColumnDefinition41` payload.
 - `pub struct StmtPrepareOk { pub statementId: U32 pub numColumns: U16 pub numParams: U16 pub warningCount: U16 }` — Parsed `COM_STMT_PREPARE_OK` packet (`0x00`).
-- `pub fun ParseStmtPrepareOk(payload: List[U8]) -> Result[StmtPrepareOk,String]` — Parses a `COM_STMT_PREPARE_OK` packet payload.
+- `pub fun ParseStmtPrepareOk(payload: List[U8]) -> Result[StmtPrepareOk,MysqlError]` — Parses a `COM_STMT_PREPARE_OK` packet payload.
 - `pub struct MysqlPool { /* private fields */ }`
 - `pub fun MysqlPool.New(cfg: MysqlConfig, maxIdle: I64) -> MysqlPool` — Thread-safe connection pool managing reusable `MysqlConn` instances with bounded capacity.
 - `pub fun MysqlPool.NewWithLimits(cfg: MysqlConfig, maxOpen: I64, maxIdle: I64) -> MysqlPool` — Creates a new `MysqlPool` with explicit `maxOpen` and `maxIdle` limits.
@@ -113,21 +123,16 @@ Pure-Lin MySQL authentication primitives: FIPS 180-4 SHA-1, `mysql_native_passwo
 - `pub fun MysqlPool.ExecParams(var self, sql: String, params: List[MysqlValue]) -> Result[ExecResult,MysqlError]` — Executes a binary prepared statement with parameters using a pooled connection.
 - `pub fun MysqlPool.QueryParams(var self, sql: String, params: List[MysqlValue]) -> Result[QueryResult,MysqlError]` — Executes a binary prepared query with parameters using a pooled connection.
 - `pub fun MysqlPool.Close(var self)` — Closes all cached idle connections and prevents future checkouts.
-- `pub struct MysqlError { pub code: U16 pub sqlState: String pub message: String }` — Error returned by MySQL client operations (preserving server `ERR_Packet` code & SQLSTATE).
-- `pub fun MysqlError.Client(message: String) -> MysqlError` — Constructs a client-side protocol/transport error (`code = 0`).
-- `pub fun MysqlError.FromErrPacket(err: ErrPacket) -> MysqlError` — Constructs a server error from a parsed `ErrPacket`.
-- `pub fun MysqlError.IsServerError(self) -> Bool` — Returns `true` if this error originated from a MySQL server `ERR_Packet`.
-- `pub fun MysqlError.ToString(self) -> String` — Formats this error as a human-readable message.
 - `pub enum MysqlValue { Null Bool(Bool) Int(I64) Uint(U64) Float(F64) Text(String) Bytes(List[U8]) }` — Typed MySQL column / parameter value supporting both text and binary protocols.
 - `pub fun MysqlValue.IsNull(self) -> Bool` — Returns `true` if this value is SQL `NULL`.
-- `pub fun MysqlValue.AsString(self) -> Result[String,String]` — Converts this value into a `String` if non-null.
-- `pub fun MysqlValue.AsI64(self) -> Result[I64,String]` — Converts this value into a signed `I64` if compatible.
-- `pub fun MysqlValue.AsU64(self) -> Result[U64,String]` — Converts this value into an unsigned `U64` if compatible.
-- `pub fun MysqlValue.AsF64(self) -> Result[F64,String]` — Converts this value into an `F64` if compatible.
-- `pub fun MysqlValue.AsBool(self) -> Result[Bool,String]` — Converts this value into a `Bool` if compatible.
-- `pub fun MysqlValue.AsBytes(self) -> Result[List[U8],String]` — Converts this value into raw `List[U8]` bytes if non-null.
-- `pub fun DecodeTextRow(payload: List[U8], columns: List[ColumnDefinition41]) -> Result[List[MysqlValue],String]` — Decodes a MySQL text-protocol `ResultsetRow` packet according to column metadata.
-- `pub fun DecodeBinaryRow(payload: List[U8], columns: List[ColumnDefinition41]) -> Result[List[MysqlValue],String]` — Decodes a MySQL binary-protocol `BinaryProtocolResultsetRow` packet (`0x00` header +
+- `pub fun MysqlValue.AsString(self) -> Result[String,MysqlError]` — Converts this value into a `String` if non-null.
+- `pub fun MysqlValue.AsI64(self) -> Result[I64,MysqlError]` — Converts this value into a signed `I64` if compatible.
+- `pub fun MysqlValue.AsU64(self) -> Result[U64,MysqlError]` — Converts this value into an unsigned `U64` if compatible.
+- `pub fun MysqlValue.AsF64(self) -> Result[F64,MysqlError]` — Converts this value into an `F64` if compatible.
+- `pub fun MysqlValue.AsBool(self) -> Result[Bool,MysqlError]` — Converts this value into a `Bool` if compatible.
+- `pub fun MysqlValue.AsBytes(self) -> Result[List[U8],MysqlError]` — Converts this value into raw `List[U8]` bytes if non-null.
+- `pub fun DecodeTextRow(payload: List[U8], columns: List[ColumnDefinition41]) -> Result[List[MysqlValue],MysqlError]` — Decodes a MySQL text-protocol `ResultsetRow` packet according to column metadata.
+- `pub fun DecodeBinaryRow(payload: List[U8], columns: List[ColumnDefinition41]) -> Result[List[MysqlValue],MysqlError]` — Decodes a MySQL binary-protocol `BinaryProtocolResultsetRow` packet (`0x00` header +
 - `pub fun EncodeComQuery(sql: String) -> List[U8]` — Encodes a `COM_QUERY` (`0x03`) command payload.
 - `pub fun EncodeComPing() -> List[U8]` — Encodes a `COM_PING` (`0x0E`) command payload.
 - `pub fun EncodeComQuit() -> List[U8]` — Encodes a `COM_QUIT` (`0x01`) command payload.
@@ -142,18 +147,18 @@ Pure-Lin MySQL authentication primitives: FIPS 180-4 SHA-1, `mysql_native_passwo
 - `pub fun MysqlRow.GetByName(self, name: String) -> Option[MysqlValue]` — Returns the `MysqlValue` for column `name`, or `.None` if not found.
 - `pub fun MysqlRow.IsNull(self, idx: I64) -> Bool` — Returns `true` if column `idx` is SQL `NULL` (or out of bounds).
 - `pub fun MysqlRow.IsNullByName(self, name: String) -> Bool` — Returns `true` if column `name` is SQL `NULL` (or not found).
-- `pub fun MysqlRow.GetString(self, idx: I64) -> Result[String,String]`
-- `pub fun MysqlRow.GetStringByName(self, name: String) -> Result[String,String]` — Returns column `name` as a `String`.
-- `pub fun MysqlRow.GetI64(self, idx: I64) -> Result[I64,String]` — Returns column `idx` as a signed `I64`.
-- `pub fun MysqlRow.GetI64ByName(self, name: String) -> Result[I64,String]` — Returns column `name` as a signed `I64`.
-- `pub fun MysqlRow.GetU64(self, idx: I64) -> Result[U64,String]` — Returns column `idx` as an unsigned `U64`.
-- `pub fun MysqlRow.GetU64ByName(self, name: String) -> Result[U64,String]` — Returns column `name` as an unsigned `U64`.
-- `pub fun MysqlRow.GetF64(self, idx: I64) -> Result[F64,String]` — Returns column `idx` as an `F64`.
-- `pub fun MysqlRow.GetF64ByName(self, name: String) -> Result[F64,String]` — Returns column `name` as an `F64`.
-- `pub fun MysqlRow.GetBool(self, idx: I64) -> Result[Bool,String]` — Returns column `idx` as a `Bool`.
-- `pub fun MysqlRow.GetBoolByName(self, name: String) -> Result[Bool,String]` — Returns column `name` as a `Bool`.
-- `pub fun MysqlRow.GetBytes(self, idx: I64) -> Result[List[U8],String]` — Returns column `idx` as raw `List[U8]` bytes.
-- `pub fun MysqlRow.GetBytesByName(self, name: String) -> Result[List[U8],String]` — Returns column `name` as raw `List[U8]` bytes.
+- `pub fun MysqlRow.GetString(self, idx: I64) -> Result[String,MysqlError]`
+- `pub fun MysqlRow.GetStringByName(self, name: String) -> Result[String,MysqlError]` — Returns column `name` as a `String`.
+- `pub fun MysqlRow.GetI64(self, idx: I64) -> Result[I64,MysqlError]` — Returns column `idx` as a signed `I64`.
+- `pub fun MysqlRow.GetI64ByName(self, name: String) -> Result[I64,MysqlError]` — Returns column `name` as a signed `I64`.
+- `pub fun MysqlRow.GetU64(self, idx: I64) -> Result[U64,MysqlError]` — Returns column `idx` as an unsigned `U64`.
+- `pub fun MysqlRow.GetU64ByName(self, name: String) -> Result[U64,MysqlError]` — Returns column `name` as an unsigned `U64`.
+- `pub fun MysqlRow.GetF64(self, idx: I64) -> Result[F64,MysqlError]` — Returns column `idx` as an `F64`.
+- `pub fun MysqlRow.GetF64ByName(self, name: String) -> Result[F64,MysqlError]` — Returns column `name` as an `F64`.
+- `pub fun MysqlRow.GetBool(self, idx: I64) -> Result[Bool,MysqlError]` — Returns column `idx` as a `Bool`.
+- `pub fun MysqlRow.GetBoolByName(self, name: String) -> Result[Bool,MysqlError]` — Returns column `name` as a `Bool`.
+- `pub fun MysqlRow.GetBytes(self, idx: I64) -> Result[List[U8],MysqlError]` — Returns column `idx` as raw `List[U8]` bytes.
+- `pub fun MysqlRow.GetBytesByName(self, name: String) -> Result[List[U8],MysqlError]` — Returns column `name` as raw `List[U8]` bytes.
 - `pub struct ExecResult { pub affectedRows: U64 pub lastInsertId: U64 pub statusFlags: U16 pub warnings: U16 pub info: String }` — Summary returned by non-row-producing SQL statements (`INSERT`, `UPDATE`, `DELETE`, DDL).
 - `pub struct QueryResult { pub columns: List[ColumnDefinition41] pub rows: List[MysqlRow] }` — Result set returned by `Query` and `QueryParams`.
 - `pub struct PreparedStmt { pub id: U32 pub numColumns: U16 pub numParams: U16 pub paramDefs: List[ColumnDefinition41] pub columnDefs: List[ColumnDefinition41] }` — Handle representing a server-side prepared statement from `COM_STMT_PREPARE`.
@@ -258,9 +263,9 @@ Pure-Lin MySQL authentication primitives: FIPS 180-4 SHA-1, `mysql_native_passwo
 - `pub fun WriteU24Le(out: List[U8], v: U32)` — Appends a 24-bit unsigned little-endian integer to `out`.
 - `pub fun WriteU32Le(out: List[U8], v: U32)` — Appends a 32-bit unsigned little-endian integer to `out`.
 - `pub fun WriteU64Le(out: List[U8], v: U64)` — Appends a 64-bit unsigned little-endian integer to `out`.
-- `pub fun ReadU16Le(buf: List[U8], pos: I64) -> Result[U16,String]` — Reads a 16-bit unsigned little-endian integer from `buf` at `pos`.
-- `pub fun ReadU24Le(buf: List[U8], pos: I64) -> Result[U32,String]` — Reads a 24-bit unsigned little-endian integer from `buf` at `pos`.
-- `pub fun ReadU32Le(buf: List[U8], pos: I64) -> Result[U32,String]` — Reads a 32-bit unsigned little-endian integer from `buf` at `pos`.
-- `pub fun ReadU64Le(buf: List[U8], pos: I64) -> Result[U64,String]` — Reads a 64-bit unsigned little-endian integer from `buf` at `pos`.
+- `pub fun ReadU16Le(buf: List[U8], pos: I64) -> Result[U16,MysqlError]` — Reads a 16-bit unsigned little-endian integer from `buf` at `pos`.
+- `pub fun ReadU24Le(buf: List[U8], pos: I64) -> Result[U32,MysqlError]` — Reads a 24-bit unsigned little-endian integer from `buf` at `pos`.
+- `pub fun ReadU32Le(buf: List[U8], pos: I64) -> Result[U32,MysqlError]` — Reads a 32-bit unsigned little-endian integer from `buf` at `pos`.
+- `pub fun ReadU64Le(buf: List[U8], pos: I64) -> Result[U64,MysqlError]` — Reads a 64-bit unsigned little-endian integer from `buf` at `pos`.
 - `pub fun WriteLenEncInt(out: List[U8], v: U64)` — Appends a MySQL length-encoded integer (`lenenc_int`) to `out`.
 

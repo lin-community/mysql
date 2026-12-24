@@ -14,6 +14,7 @@ Pure-Lin MySQL wire protocol client (v10 / 4.1+ / 8.0 / 8.4) with a unified `Pla
   - 4-byte packet framing with automatic multi-packet (>16 MiB) splitting and reassembly.
   - Length-encoded integers (`lenenc_int`) and strings (`lenenc_str`), `InitialHandshakeV10`, `HandshakeResponse41`, `OK_Packet`, `ERR_Packet` (code + SQLSTATE), `EOF_Packet`, `ColumnDefinition41`.
   - Both **Text Protocol** (`COM_QUERY`) and **Binary Protocol** (`COM_STMT_PREPARE` / `COM_STMT_EXECUTE` / `COM_STMT_CLOSE`, 2-bit-offset NULL bitmap, typed integers, floats, temporals, strings, and raw binary BLOBs).
+- **Structured errors (`MysqlError` / `MysqlErrorKind`)**: All public fallible functions return `! MysqlError` with structured `kind` (`InvalidInput`, `InvalidConfig`, `Protocol`, `Auth`, `Crypto`, `Server`, `LimitExceeded`, `Timeout`, `Io`, `Closed`, `Unsupported`, `Internal`), preserving server `ERR_Packet` `code` and `sqlState`, implementing `Eq` and `ToString`.
 - **High-Level Client & Pool**:
   - `ParseDsn("mysql://user:pass@host:3306/db?charset=utf8mb4&timeout=5000&allowPublicKeyRetrieval=false")` (IPv6 literals such as `mysql://[::1]:3306/db` supported).
   - `MysqlConn`: `Connect`, `ConnectDsn`, `Ping`, `Exec`, `Query`, `Prepare`, `ExecuteStmt`, `QueryStmt`, `CloseStmt`, `ExecParams`, `QueryParams`, `Begin`, `Commit`, `Rollback`, `Close`.
@@ -24,7 +25,7 @@ Pure-Lin MySQL wire protocol client (v10 / 4.1+ / 8.0 / 8.4) with a unified `Pla
 
 ```toml
 [dependencies]
-"lin-community/mysql" = "0.1.6"
+"lin-community/mysql" = "0.2.0"
 ```
 
 ```bash

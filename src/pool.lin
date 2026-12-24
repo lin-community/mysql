@@ -62,20 +62,14 @@ def MysqlPool {
 	/// Parses a `mysql://` DSN and creates a new `MysqlPool`.
 
 	pub fun FromDsn(dsn: String, maxIdle: I64) -> MysqlPool ! MysqlError {
-		let cfg = match ParseDsn(dsn) {
-			.Ok(c) => c
-			.Err(e) => return .Err(MysqlError.Client(e))
-		}
+		let cfg = try ParseDsn(dsn)
 		.Ok(MysqlPool.New(cfg, maxIdle))
 	}
 
 	/// Parses a `mysql://` DSN and creates a new `MysqlPool` with explicit `maxOpen`/`maxIdle`.
 
 	pub fun FromDsnWithLimits(dsn: String, maxOpen: I64, maxIdle: I64) -> MysqlPool ! MysqlError {
-		let cfg = match ParseDsn(dsn) {
-			.Ok(c) => c
-			.Err(e) => return .Err(MysqlError.Client(e))
-		}
+		let cfg = try ParseDsn(dsn)
 		.Ok(MysqlPool.NewWithLimits(cfg, maxOpen, maxIdle))
 	}
 
@@ -127,8 +121,10 @@ def MysqlPool {
 			let candidate = box Option[MysqlConn].None
 			let reservedId = box (0 as I64)
 			let errMsg = box ""
+			let errKind = box MysqlErrorKind.Closed
 			self.state.With((st) => {
 				if (*st).closed {
+					*errKind = .Closed
 					*errMsg = "mysql: pool is closed"
 					return
 				}
@@ -148,6 +144,7 @@ def MysqlPool {
 					}
 				}
 				if (*st).activeIds.Len() >= (*st).maxOpen {
+					*errKind = .LimitExceeded
 					*errMsg = "mysql: pool exhausted (maxOpen=" + FormatI64((*st).maxOpen) + ")"
 					return
 				}
@@ -157,7 +154,7 @@ def MysqlPool {
 				*reservedId = cid
 			})
 
-			if *errMsg != "" { return .Err(MysqlError.Client(*errMsg)) }
+			if *errMsg != "" { return .Err(MysqlError.New(*errKind, *errMsg)) }
 			match *candidate {
 				.Some(c) => {
 					var conn = c
@@ -196,12 +193,12 @@ def MysqlPool {
 			})
 			if *closedDuringConnect {
 				conn.Close()
-				return .Err(MysqlError.Client("mysql: pool is closed"))
+				return .Err(MysqlError.New(.Closed, "mysql: pool is closed"))
 			}
 			conn.poolId = cid
 			return .Ok(conn)
 		}
-		.Err(MysqlError.Client("mysql: pool acquire failed"))
+		.Err(MysqlError.New(.Internal, "mysql: pool acquire failed"))
 	}
 
 	/// Returns `conn` to the pool for reuse, or closes it if the pool is full, closed,

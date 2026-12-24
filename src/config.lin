@@ -1,10 +1,10 @@
 import std.encoding
 
 /// Parses a `mysql://[user[:password]@]host[:port][/database][?charset=...&timeout=...]` DSN.
-pub fun ParseDsn(dsn: String) -> MysqlConfig ! String {
+pub fun ParseDsn(dsn: String) -> MysqlConfig ! MysqlError {
 	let trimmed = AsciiTrim(dsn)
 	if !trimmed.StartsWith("mysql://") {
-		return .Err("mysql: dsn must start with 'mysql://'")
+		return .Err(MysqlError.New(.InvalidConfig, "mysql: dsn must start with 'mysql://'"))
 	}
 	var rest = trimmed.Slice(8, trimmed.Len())
 	var cfg = MysqlConfig.Default()
@@ -43,22 +43,28 @@ pub fun ParseDsn(dsn: String) -> MysqlConfig ! String {
 	}
 
 	// Parse host[:port] (supporting IPv6 bracketed form [::1]:3306)
-	if hostPort.Len() == 0 { return .Err("mysql: dsn missing host") }
+	if hostPort.Len() == 0 {
+		return .Err(MysqlError.New(.InvalidConfig, "mysql: dsn missing host"))
+	}
 	if hostPort.ByteAt(0) == b'[' {
 		let closeBracket = IndexOfByte(hostPort, b']', 1)
-		if closeBracket < 0 { return .Err("mysql: dsn unclosed IPv6 bracket") }
+		if closeBracket < 0 {
+			return .Err(MysqlError.New(.InvalidConfig, "mysql: dsn unclosed IPv6 bracket"))
+		}
 		cfg.host = hostPort.Slice(1, closeBracket)
 		if closeBracket + 1 < hostPort.Len() {
 			if hostPort.ByteAt(closeBracket + 1) != b':' {
-				return .Err("mysql: dsn unexpected characters after IPv6 host")
+				return .Err(MysqlError.New(.InvalidConfig, "mysql: dsn unexpected characters after IPv6 host"))
 			}
 			let portStr = hostPort.Slice(closeBracket + 2, hostPort.Len())
 			match ParseI64String(portStr) {
 				.Some(p) => {
-					if p <= 0 || p > 65535 { return .Err("mysql: dsn port out of range") }
+					if p <= 0 || p > 65535 {
+						return .Err(MysqlError.New(.InvalidConfig, "mysql: dsn port out of range"))
+					}
 					cfg.port = p
 				}
-				.None => return .Err("mysql: dsn invalid port: " + portStr)
+				.None => return .Err(MysqlError.New(.InvalidConfig, "mysql: dsn invalid port: " + portStr))
 			}
 		}
 	} else {
@@ -68,16 +74,20 @@ pub fun ParseDsn(dsn: String) -> MysqlConfig ! String {
 			let portStr = hostPort.Slice(colonIdx + 1, hostPort.Len())
 			match ParseI64String(portStr) {
 				.Some(p) => {
-					if p <= 0 || p > 65535 { return .Err("mysql: dsn port out of range") }
+					if p <= 0 || p > 65535 {
+						return .Err(MysqlError.New(.InvalidConfig, "mysql: dsn port out of range"))
+					}
 					cfg.port = p
 				}
-				.None => return .Err("mysql: dsn invalid port: " + portStr)
+				.None => return .Err(MysqlError.New(.InvalidConfig, "mysql: dsn invalid port: " + portStr))
 			}
 		} else {
 			cfg.host = hostPort
 		}
 	}
-	if cfg.host.Len() == 0 { return .Err("mysql: dsn missing host") }
+	if cfg.host.Len() == 0 {
+		return .Err(MysqlError.New(.InvalidConfig, "mysql: dsn missing host"))
+	}
 
 	// Parse query parameters
 	if query.Len() > 0 {
@@ -98,15 +108,17 @@ pub fun ParseDsn(dsn: String) -> MysqlConfig ! String {
 						.Some(cs) => {
 							cfg.charset = cs
 						}
-						.None => return .Err("mysql: dsn unsupported charset: " + v)
+						.None => return .Err(MysqlError.New(.InvalidConfig, "mysql: dsn unsupported charset: " + v))
 					}
 				} else if k == "timeout" || k == "timeoutms" || k == "readtimeout" {
 					match ParseI64String(v) {
 						.Some(ms) => {
-							if ms < 0 { return .Err("mysql: dsn negative timeout") }
+							if ms < 0 {
+								return .Err(MysqlError.New(.InvalidConfig, "mysql: dsn negative timeout"))
+							}
 							cfg.timeoutMs = ms
 						}
-						.None => return .Err("mysql: dsn invalid timeout: " + v)
+						.None => return .Err(MysqlError.New(.InvalidConfig, "mysql: dsn invalid timeout: " + v))
 					}
 				} else if k == "allowpublickeyretrieval" {
 					let flag = AsciiLower(v)
@@ -115,7 +127,7 @@ pub fun ParseDsn(dsn: String) -> MysqlConfig ! String {
 					} else if flag == "false" {
 						cfg.allowPublicKeyRetrieval = false
 					} else {
-						return .Err("mysql: dsn invalid allowPublicKeyRetrieval: " + v)
+						return .Err(MysqlError.New(.InvalidConfig, "mysql: dsn invalid allowPublicKeyRetrieval: " + v))
 					}
 				}
 			}
