@@ -1,0 +1,468 @@
+import std.encoding
+
+/// Encodes a `COM_STMT_EXECUTE` (`0x17`) binary protocol command payload with typed parameters.
+pub fun EncodeComStmtExecute(stmtId: U32, params: List[MysqlValue]) -> List[U8] {
+	let out: List[U8] = [COM_STMT_EXECUTE]
+	WriteU32Le(out, stmtId)
+	out.Push(0 as U8) // flags: CURSOR_TYPE_NO_CURSOR
+	WriteU32Le(out, 1 as U32) // iteration_count = 1
+
+	let numParams = params.Len()
+	if numParams == 0 { return out }
+
+	// Null bitmap: (numParams + 7) / 8 bytes (0-bit offset for execute request).
+	let bitmapLen = (numParams + 7) / 8
+	let bitmap: List[U8] = []
+	var i: I64 = 0
+	for i < bitmapLen {
+		bitmap.Push(0 as U8)
+		i += 1
+	}
+	i = 0
+	for i < numParams {
+		if params[i].IsNull() {
+			let byteIdx = i / 8
+			let bitMask = (1 << i % 8) as U8
+			bitmap.Set(byteIdx, bitmap[byteIdx] | bitMask)
+		}
+		i += 1
+	}
+	i = 0
+	for i < bitmapLen {
+		out.Push(bitmap[i])
+		i += 1
+	}
+
+	// new_params_bind_flag = 1 (send parameter type headers)
+	out.Push(1 as U8)
+
+	// Parameter type headers (2 bytes per param: typeCode, unsignedFlag)
+	i = 0
+	for i < numParams {
+		match params[i] {
+			.Null => {
+				out.Push(MYSQL_TYPE_NULL)
+				out.Push(0x00 as U8)
+			}
+			.Bool(_) => {
+				out.Push(MYSQL_TYPE_TINY)
+				out.Push(0x00 as U8)
+			}
+			.Int(_) => {
+				out.Push(MYSQL_TYPE_LONGLONG)
+				out.Push(0x00 as U8)
+			}
+			.Uint(_) => {
+				out.Push(MYSQL_TYPE_LONGLONG)
+				out.Push(0x80 as U8)
+			}
+			.Float(_) => {
+				out.Push(MYSQL_TYPE_DOUBLE)
+				out.Push(0x00 as U8)
+			}
+			.Text(_) => {
+				out.Push(MYSQL_TYPE_VAR_STRING)
+				out.Push(0x00 as U8)
+			}
+			.Bytes(_) => {
+				out.Push(MYSQL_TYPE_BLOB)
+				out.Push(0x00 as U8)
+			}
+		}
+		i += 1
+	}
+
+	// Parameter binary payloads (only for non-NULL values)
+	i = 0
+	for i < numParams {
+		match params[i] {
+			.Null => {}
+			.Bool(b) => {
+				out.Push(if b { 1 as U8 } else { 0 as U8 })
+			}
+			.Int(v) => {
+				WriteU64Le(out, v as U64)
+			}
+			.Uint(v) => {
+				WriteU64Le(out, v)
+			}
+			.Float(v) => {
+				WriteU64Le(out, F64ToBits(v))
+			}
+			.Text(s) => {
+				WriteLenEncString(out, s)
+			}
+			.Bytes(bs) => {
+				WriteLenEncBytes(out, bs)
+			}
+		}
+		i += 1
+	}
+	out
+}
+
+// ============================================================================
+// High-Level Row, Result, PreparedStmt & Config / DSN Types
+// ============================================================================
+
+/// A single row from a text or binary MySQL result set with typed getters.
+pub struct MysqlRow {
+	pub columns: List[ColumnDefinition41]
+	pub values: List[MysqlValue]
+	/// Internal cache of exact-name column indexes built by `MysqlRow.New` and result decoding.
+	///
+	/// Kept public for backward-compatible `MysqlRow{ columns: ...; values: ... }` literal
+	/// construction: Lin forbids cross-module literals when a struct has non-public fields.
+	/// External code should not read or populate this field; literals leave it empty and
+	/// `ColumnIndex` falls back to a linear scan over `columns`.
+	pub colIndex: Map[String, I64] = [:]
+	/// Internal cache of ASCII-lowercased column indexes (first matching column wins).
+	///
+	/// Public only for `MysqlRow` struct-literal compatibility; do not depend on its contents.
+	pub colIndexFold: Map[String, I64] = [:]
+}
+
+/// Builds exact-match and ASCII-lowercased column-name index maps for `columns`.
+///
+/// First occurrence wins, matching the linear scan order of `ColumnIndex`.
+fun BuildColumnIndexMaps(columns: List[ColumnDefinition41]) -> struct(Map[String, I64], Map[String, I64]) {
+	let exact: Map[String, I64] = [:]
+	let fold: Map[String, I64] = [:]
+	var i: I64 = 0
+	for i < columns.Len() {
+		let colName = columns[i].name
+		if !exact.Has(colName) {
+			exact.Set(colName, i)
+		}
+		let lower = AsciiLower(colName)
+		if !fold.Has(lower) {
+			fold.Set(lower, i)
+		}
+		i += 1
+	}
+	.(exact, fold)
+}
+
+/// Creates a `MysqlRow` pre-indexed by column name.
+fun MakeMysqlRow(columns: List[ColumnDefinition41], values: List[MysqlValue], exact: Map[String, I64], fold: Map[String, I64]) -> MysqlRow {
+	MysqlRow{
+		columns: columns
+		values: values
+		colIndex: exact
+		colIndexFold: fold
+	}
+}
+
+def MysqlRow {
+	/// Constructs a row with cached column-name indexes for fast `ColumnIndex` lookups.
+	pub fun New(columns: List[ColumnDefinition41], values: List[MysqlValue]) -> MysqlRow {
+		let maps = BuildColumnIndexMaps(columns)
+		MakeMysqlRow(columns, values, maps.0, maps.1)
+	}
+
+	/// Returns the number of columns in this row.
+	pub fun Len(self) -> I64 {
+		self.values.Len()
+	}
+
+	/// Looks up a column index by name (case-sensitive first, then ASCII case-insensitive).
+	///
+	/// Rows created by `MysqlRow.New` or by query decoding use a prebuilt column-name
+	/// index (O(1)); rows built via a struct literal (with default/empty internal index
+	/// fields) fall back to a linear scan. Case-insensitive matching folds ASCII bytes
+	/// without allocating a lowercase copy of each column name.
+
+	pub fun ColumnIndex(self, name: String) -> ?I64 {
+		if self.colIndexFold.Len() > 0 || self.colIndex.Len() > 0 {
+			if let .Some(idx) = self.colIndex.Get(name) {
+				return .Some(idx)
+			}
+			if let .Some(idx) = self.colIndexFold.Get(AsciiLower(name)) {
+				return .Some(idx)
+			}
+			return .None
+		}
+		var i: I64 = 0
+		for i < self.columns.Len() {
+			if self.columns[i].name == name { return .Some(i) }
+			i += 1
+		}
+		let n = name.Len()
+		i = 0
+		for i < self.columns.Len() {
+			let colName = self.columns[i].name
+			if colName.Len() == n && AsciiEqualFold(colName, name) { return .Some(i) }
+			i += 1
+		}
+		.None
+	}
+
+	/// Returns the `MysqlValue` at column index `idx`, or `.None` if out of bounds.
+
+	pub fun Get(self, idx: I64) -> ?MysqlValue {
+		if idx < 0 || idx >= self.values.Len() { return .None }
+		.Some(self.values[idx])
+	}
+
+	/// Returns the `MysqlValue` for column `name`, or `.None` if not found.
+
+	pub fun GetByName(self, name: String) -> ?MysqlValue {
+		match self.ColumnIndex(name) {
+			.Some(idx) => self.Get(idx)
+			.None => .None
+		}
+	}
+
+	/// Returns `true` if column `idx` is SQL `NULL` (or out of bounds).
+	///
+	/// For compatibility, out-of-bounds indices return `true`; use `Get(idx)` or the typed
+	/// getters when you need an explicit out-of-bounds error.
+
+	pub fun IsNull(self, idx: I64) -> Bool {
+		match self.Get(idx) {
+			.Some(v) => v.IsNull()
+			.None => true
+		}
+	}
+
+	/// Returns `true` if column `name` is SQL `NULL` (or not found).
+
+	pub fun IsNullByName(self, name: String) -> Bool {
+		match self.GetByName(name) {
+			.Some(v) => v.IsNull()
+			.None => true
+		}
+	}
+
+	/// Returns column `idx` as a `String`.
+
+	fun RequireValue(self, idx: I64) -> MysqlValue ! String {
+		if idx < 0 || idx >= self.values.Len() {
+			return .Err("mysql: column index out of bounds")
+		}
+		.Ok(self.values[idx])
+	}
+
+	fun ResolveName(self, name: String) -> I64 ! String {
+		match self.ColumnIndex(name) {
+			.Some(idx) => .Ok(idx)
+			.None => .Err("mysql: column not found: " + name)
+		}
+	}
+
+	pub fun GetString(self, idx: I64) -> String ! String {
+		let v = try self.RequireValue(idx)
+		v.AsString()
+	}
+
+	/// Returns column `name` as a `String`.
+
+	pub fun GetStringByName(self, name: String) -> String ! String {
+		let idx = try self.ResolveName(name)
+		self.GetString(idx)
+	}
+
+	/// Returns column `idx` as a signed `I64`.
+
+	pub fun GetI64(self, idx: I64) -> I64 ! String {
+		let v = try self.RequireValue(idx)
+		v.AsI64()
+	}
+
+	/// Returns column `name` as a signed `I64`.
+
+	pub fun GetI64ByName(self, name: String) -> I64 ! String {
+		let idx = try self.ResolveName(name)
+		self.GetI64(idx)
+	}
+
+	/// Returns column `idx` as an unsigned `U64`.
+
+	pub fun GetU64(self, idx: I64) -> U64 ! String {
+		let v = try self.RequireValue(idx)
+		v.AsU64()
+	}
+
+	/// Returns column `name` as an unsigned `U64`.
+
+	pub fun GetU64ByName(self, name: String) -> U64 ! String {
+		let idx = try self.ResolveName(name)
+		self.GetU64(idx)
+	}
+
+	/// Returns column `idx` as an `F64`.
+
+	pub fun GetF64(self, idx: I64) -> F64 ! String {
+		let v = try self.RequireValue(idx)
+		v.AsF64()
+	}
+
+	/// Returns column `name` as an `F64`.
+
+	pub fun GetF64ByName(self, name: String) -> F64 ! String {
+		let idx = try self.ResolveName(name)
+		self.GetF64(idx)
+	}
+
+	/// Returns column `idx` as a `Bool`.
+
+	pub fun GetBool(self, idx: I64) -> Bool ! String {
+		let v = try self.RequireValue(idx)
+		v.AsBool()
+	}
+
+	/// Returns column `name` as a `Bool`.
+
+	pub fun GetBoolByName(self, name: String) -> Bool ! String {
+		let idx = try self.ResolveName(name)
+		self.GetBool(idx)
+	}
+
+	/// Returns column `idx` as raw `List[U8]` bytes.
+
+	pub fun GetBytes(self, idx: I64) -> List[U8] ! String {
+		let v = try self.RequireValue(idx)
+		v.AsBytes()
+	}
+
+	/// Returns column `name` as raw `List[U8]` bytes.
+
+	pub fun GetBytesByName(self, name: String) -> List[U8] ! String {
+		let idx = try self.ResolveName(name)
+		self.GetBytes(idx)
+	}
+}
+
+/// Summary returned by non-row-producing SQL statements (`INSERT`, `UPDATE`, `DELETE`, DDL).
+pub struct ExecResult {
+	pub affectedRows: U64
+	pub lastInsertId: U64
+	pub statusFlags: U16
+	pub warnings: U16
+	pub info: String
+}
+
+/// Result set returned by `Query` and `QueryParams`.
+pub struct QueryResult {
+	pub columns: List[ColumnDefinition41]
+	pub rows: List[MysqlRow]
+}
+
+/// Handle representing a server-side prepared statement from `COM_STMT_PREPARE`.
+pub struct PreparedStmt {
+	pub id: U32
+	pub numColumns: U16
+	pub numParams: U16
+	pub paramDefs: List[ColumnDefinition41]
+	pub columnDefs: List[ColumnDefinition41]
+}
+
+/// Connection configuration for MySQL.
+pub struct MysqlConfig {
+	pub host: String
+	pub port: I64
+	pub user: String
+	pub password: String
+	pub database: String
+	pub charset: U8
+	pub timeoutMs: I64
+	/// Whether `caching_sha2_password` full-auth over plaintext TCP may request the
+	/// server's RSA public key. Defaults to `false` to prevent MITM key substitution.
+	pub allowPublicKeyRetrieval: Bool
+	/// Enables TLS 1.3 transport (`CLIENT_SSL` is negotiated via the TLS record layer
+	/// before MySQL protocol v10 starts). Defaults to `false` for backward compatibility.
+	pub tlsEnabled: Bool = false
+	/// Optional PEM-encoded root CA bundle used to verify the MySQL server certificate.
+	/// When empty, the system trust store is used. Certificate and hostname verification
+	/// are always enabled; there is no insecure-skip-verify option.
+	pub rootCaPem: String = ""
+	/// Optional server name used for certificate hostname verification and SNI.
+	/// When empty, the dialed `host` from the configuration is used.
+	pub serverName: String = ""
+}
+
+def MysqlConfig {
+	/// Returns default MySQL connection settings (`127.0.0.1:3306`, user `root`, `utf8mb4`).
+	pub fun Default() -> MysqlConfig {
+		MysqlConfig{
+			host: "127.0.0.1"
+			port: DEFAULT_PORT
+			user: "root"
+			password: ""
+			database: ""
+			charset: DEFAULT_CHARSET
+			timeoutMs: DEFAULT_TIMEOUT_MS
+			allowPublicKeyRetrieval: false
+			tlsEnabled: false
+			rootCaPem: ""
+			serverName: ""
+		}
+	}
+
+	/// Constructs a `MysqlConfig` with standard charset (`utf8mb4`) and timeout (`15000ms`).
+
+	pub fun New(host: String, port: I64, user: String, password: String, database: String) -> MysqlConfig {
+		MysqlConfig{
+			host: if host.Len() > 0 { host } else { "127.0.0.1" }
+			port: if port > 0 { port } else { DEFAULT_PORT }
+			user: user
+			password: password
+			database: database
+			charset: DEFAULT_CHARSET
+			timeoutMs: DEFAULT_TIMEOUT_MS
+			allowPublicKeyRetrieval: false
+			tlsEnabled: false
+			rootCaPem: ""
+			serverName: ""
+		}
+	}
+}
+
+fun ParseCharsetOption(name: String) -> ?U8 {
+	let low = AsciiLower(AsciiTrim(name))
+	if low == "utf8mb4" || low == "utf8mb4_general_ci" {
+		return .Some(CHARSET_UTF8MB4_GENERAL_CI)
+	}
+	if low == "utf8mb4_unicode_ci" { return .Some(CHARSET_UTF8MB4_UNICODE_CI) }
+	if low == "utf8mb4_0900_ai_ci" { return .Some(CHARSET_UTF8MB4_0900_AI_CI) }
+	if low == "utf8" || low == "utf8mb3" || low == "utf8_general_ci" {
+		return .Some(CHARSET_UTF8_GENERAL_CI)
+	}
+	if low == "latin1" || low == "latin1_swedish_ci" {
+		return .Some(CHARSET_LATIN1_SWEDISH_CI)
+	}
+	if low == "ascii" { return .Some(CHARSET_ASCII_GENERAL_CI) }
+	if low == "binary" { return .Some(CHARSET_BINARY) }
+	match ParseI64String(low) {
+		.Some(v) => {
+			if v >= 1 && v <= 255 { return .Some(v as U8) }
+			.None
+		}
+		.None => .None
+	}
+}
+
+fun LastIndexOfByte(s: String, target: U8) -> I64 {
+	var i = s.Len() - 1
+	for i >= 0 {
+		if s.ByteAt(i) == target { return i }
+		i -= 1
+	}
+	-1
+}
+
+fun IndexOfByte(s: String, target: U8, from: I64) -> I64 {
+	var i = if from < 0 { 0 } else { from }
+	for i < s.Len() {
+		if s.ByteAt(i) == target { return i }
+		i += 1
+	}
+	-1
+}
+
+fun UrlDecodeString(s: String) -> String ! String {
+	match encoding.UrlDecode(s) {
+		.Ok(bytes) => .Ok(String.FromBytes(bytes.AsSlice()))
+		.Err(e) => .Err(e.ToString())
+	}
+}

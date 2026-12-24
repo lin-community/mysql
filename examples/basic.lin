@@ -1,0 +1,7 @@
+import mysql
+
+pub fun Main() -> I64 {
+	let hex = mysql.HexEncodeBytes([0xdeu8, 0xadu8, 0xbeu8, 0xefu8])
+	Println("mysql hex=" + hex)
+	0
+}

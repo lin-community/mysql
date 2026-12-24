@@ -1,0 +1,89 @@
+@file:When(BuildTarget.HAS_NET)
+
+import std.net
+
+import std.rand
+
+import std.time
+
+import tls
+
+def MysqlConn {
+	fun ReadQueryResponse(var self, binary: Bool) -> QueryResult ! MysqlError {
+		let firstRes = try self.RecvPayload()
+		let pkt = firstRes.0
+		if pkt.Len() == 0 {
+			return .Err(MysqlError.Client("mysql: empty query response"))
+		}
+		if pkt[0] == 0xFF as U8 { return .Err(ParseServerErr(pkt)) }
+		if pkt[0] == 0x00 as U8 {
+			if let .Ok(ok) = ParseOkPacket(pkt, true) {
+				self.UpdateStatusFlags(ok.statusFlags)
+				try self.DrainMoreResults(ok.statusFlags)
+			}
+			let emptyCols: List[ColumnDefinition41] = []
+			let emptyRows: List[MysqlRow] = []
+			return .Ok(QueryResult{ columns: emptyCols; rows: emptyRows })
+		}
+		if pkt[0] == 0xFB as U8 {
+			return .Err(MysqlError.Client("mysql: LOCAL INFILE is not supported"))
+		}
+		let colCountRes = match ReadLenEncInt(pkt, 0) {
+			.Ok(r) => r
+			.Err(e) => return .Err(MysqlError.Client(e))
+		}
+		let colCount = colCountRes.0 as I64
+		let columns: List[ColumnDefinition41] = []
+		var i: I64 = 0
+		for i < colCount {
+			let cRes = try self.RecvPayload()
+			let col = match ParseColumnDefinition41(cRes.0) {
+				.Ok(c) => c
+				.Err(e) => return .Err(MysqlError.Client(e))
+			}
+			columns.Push(col)
+			i += 1
+		}
+		if !self.deprecateEof {
+			try self.ReadExpectedEof()
+		}
+
+		let rows: List[MysqlRow] = []
+		let colMaps = BuildColumnIndexMaps(columns)
+		let colIndex = colMaps.0
+		let colIndexFold = colMaps.1
+		var endStatus: U16 = 0 as U16
+		for {
+			let rowRes = try self.RecvPayload()
+			let rp = rowRes.0
+			if rp.Len() == 0 { return .Err(MysqlError.Client("mysql: empty row packet")) }
+			if rp[0] == 0xFF as U8 { return .Err(ParseServerErr(rp)) }
+			if self.IsRowTerminator(rp) {
+				endStatus = self.ParseRowTerminatorStatus(rp)
+				self.UpdateStatusFlags(endStatus)
+				break
+			}
+			let vals = if binary {
+				match DecodeBinaryRow(rp, columns) {
+					.Ok(v) => v
+					.Err(e) => return .Err(MysqlError.Client(e))
+				}
+			} else {
+				match DecodeTextRow(rp, columns) {
+					.Ok(v) => v
+					.Err(e) => return .Err(MysqlError.Client(e))
+				}
+			}
+			rows.Push(MakeMysqlRow(columns, vals, colIndex, colIndexFold))
+		}
+		try self.DrainMoreResults(endStatus)
+		.Ok(QueryResult{ columns: columns; rows: rows })
+	}
+}
+
+fun ParseServerErr(pkt: List[U8]) -> MysqlError {
+	match ParseErrPacket(pkt, true) {
+		.Ok(err) => MysqlError.FromErrPacket(err)
+		.Err(e) => MysqlError.Client(e)
+	}
+}

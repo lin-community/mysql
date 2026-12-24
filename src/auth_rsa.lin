@@ -1,0 +1,263 @@
+import std.encoding
+
+import std.hash
+
+/// Computes modular exponentiation `(base ^ exp) mod modulus`.
+pub fun BigUintModPow(base: BigUint, exp: BigUint, modulus: BigUint) -> BigUint {
+	if modulus.IsZero() { return BigUint.Zero() }
+	if modulus.limbs.Len() == 1 && modulus.limbs[0] == 1 as U32 {
+		return BigUint.Zero()
+	}
+	var result = BigUint.One()
+	var b = BigUintMod(base, modulus)
+	let eBits = exp.BitLen()
+	var bit: I64 = 0
+	for bit < eBits {
+		let word = exp.limbs[bit / 32]
+		let isSet = word >> (bit % 32) as U32 & 1 as U32 != 0 as U32
+		if isSet {
+			result = BigUintMod(BigUintMul(result, b), modulus)
+		}
+		if bit + 1 < eBits {
+			b = BigUintMod(BigUintMul(b, b), modulus)
+		}
+		bit += 1
+	}
+	result
+}
+
+// ============================================================================
+// ASN.1 DER SubjectPublicKeyInfo (SPKI) & PKCS#1 PEM RSA Public Key Parser
+// ============================================================================
+
+/// Parsed RSA public key consisting of big-endian unsigned modulus `n` and public exponent `e`.
+pub struct RsaPublicKey {
+	pub modulus: List[U8]
+	pub exponent: List[U8]
+}
+
+struct DerTlv {
+	tag: U8
+	valueStart: I64
+	valueEnd: I64
+	nextPos: I64
+}
+
+fun ReadDerTlv(buf: List[U8], pos: I64, limit: I64) -> DerTlv ! String {
+	if pos >= limit || pos < 0 {
+		return .Err("mysql: der: unexpected end of input")
+	}
+	let tag = buf[pos]
+	var p = pos + 1
+	if p >= limit { return .Err("mysql: der: missing length byte") }
+	let first = buf[p] as I64
+	p += 1
+	var length: I64 = 0
+	if first < 0x80 {
+		length = first
+	} else {
+		let numBytes = first & 0x7F
+		if numBytes == 0 || numBytes > 4 {
+			return .Err("mysql: der: unsupported indefinite or oversized length")
+		}
+		if p + numBytes > limit { return .Err("mysql: der: truncated length bytes") }
+		var i: I64 = 0
+		for i < numBytes {
+			length = length << 8 | buf[p + i] as I64
+			i += 1
+		}
+		p += numBytes
+	}
+	if p + length > limit {
+		return .Err("mysql: der: value exceeds container bounds")
+	}
+	.Ok(DerTlv{
+		tag: tag
+		valueStart: p
+		valueEnd: p + length
+		nextPos: p + length
+	})
+}
+
+fun StripLeadingZeroBytes(bytes: List[U8]) -> List[U8] {
+	var start: I64 = 0
+	for start < bytes.Len() - 1 && bytes[start] == 0 as U8 {
+		start += 1
+	}
+	SliceBytes(bytes, start, bytes.Len())
+}
+
+fun ParsePkcs1RsaPublicKeyDer(der: List[U8], start: I64, end: I64) -> RsaPublicKey ! String {
+	let seq = try ReadDerTlv(der, start, end)
+	if seq.tag != 0x30 as U8 {
+		return .Err("mysql: rsa: expected SEQUENCE in PKCS#1 RSAPublicKey")
+	}
+	let modTlv = try ReadDerTlv(der, seq.valueStart, seq.valueEnd)
+	if modTlv.tag != 0x02 as U8 {
+		return .Err("mysql: rsa: expected INTEGER modulus")
+	}
+	let expTlv = try ReadDerTlv(der, modTlv.nextPos, seq.valueEnd)
+	if expTlv.tag != 0x02 as U8 {
+		return .Err("mysql: rsa: expected INTEGER public exponent")
+	}
+	let modulus = StripLeadingZeroBytes(SliceBytes(der, modTlv.valueStart, modTlv.valueEnd))
+	let exponent = StripLeadingZeroBytes(SliceBytes(der, expTlv.valueStart, expTlv.valueEnd))
+	if modulus.Len() == 0 || exponent.Len() == 0 {
+		return .Err("mysql: rsa: empty modulus or exponent")
+	}
+	.Ok(RsaPublicKey{ modulus: modulus; exponent: exponent })
+}
+
+fun FindSubstr(haystack: String, needle: String, from: I64) -> I64 {
+	if needle.Len() == 0 { return from }
+	if needle.Len() > haystack.Len() { return -1 }
+	var i = if from < 0 { 0 } else { from }
+	let limit = haystack.Len() - needle.Len()
+	for i <= limit {
+		if haystack.Slice(i, i + needle.Len()) == needle { return i }
+		i += 1
+	}
+	-1
+}
+
+/// Parses a PEM-encoded RSA public key in either X.509 SPKI (`BEGIN PUBLIC KEY`) or
+/// PKCS#1 (`BEGIN RSA PUBLIC KEY`) format.
+pub fun ParseRsaPublicKeyPem(pem: String) -> RsaPublicKey ! String {
+	let spkiBeginMarker = "-----BEGIN PUBLIC KEY-----"
+	let pkcs1BeginMarker = "-----BEGIN RSA PUBLIC KEY-----"
+	var isPkcs1 = false
+	var beginIdx = FindSubstr(pem, spkiBeginMarker, 0)
+	var bodyStart: I64 = 0
+	var endMarker = "-----END PUBLIC KEY-----"
+	if beginIdx >= 0 {
+		bodyStart = beginIdx + spkiBeginMarker.Len()
+	} else {
+		beginIdx = FindSubstr(pem, pkcs1BeginMarker, 0)
+		if beginIdx < 0 { return .Err("mysql: rsa: missing PEM PUBLIC KEY header") }
+		isPkcs1 = true
+		bodyStart = beginIdx + pkcs1BeginMarker.Len()
+		endMarker = "-----END RSA PUBLIC KEY-----"
+	}
+	let endIdx = FindSubstr(pem, endMarker, bodyStart)
+	if endIdx < 0 { return .Err("mysql: rsa: missing PEM PUBLIC KEY footer") }
+	let b64Body = pem.Slice(bodyStart, endIdx)
+	let der = match encoding.Base64Decode(b64Body) {
+		.Ok(v) => v
+		.Err(e) => return .Err("mysql: rsa: invalid PEM base64: " + e.ToString())
+	}
+
+	if isPkcs1 { return ParsePkcs1RsaPublicKeyDer(der, 0, der.Len()) }
+
+	// X.509 SubjectPublicKeyInfo: SEQUENCE { AlgorithmIdentifier SEQUENCE, subjectPublicKey BIT STRING }
+	let outer = try ReadDerTlv(der, 0, der.Len())
+	if outer.tag != 0x30 as U8 {
+		return .Err("mysql: rsa: expected outer SPKI SEQUENCE")
+	}
+	let algId = try ReadDerTlv(der, outer.valueStart, outer.valueEnd)
+	if algId.tag != 0x30 as U8 {
+		return .Err("mysql: rsa: expected AlgorithmIdentifier SEQUENCE")
+	}
+	let bitStr = try ReadDerTlv(der, algId.nextPos, outer.valueEnd)
+	if bitStr.tag != 0x03 as U8 {
+		return .Err("mysql: rsa: expected subjectPublicKey BIT STRING")
+	}
+	if bitStr.valueEnd - bitStr.valueStart < 2 || der[bitStr.valueStart] != 0 as U8 {
+		return .Err("mysql: rsa: invalid BIT STRING unused-bits prefix")
+	}
+	ParsePkcs1RsaPublicKeyDer(der, bitStr.valueStart + 1, bitStr.valueEnd)
+}
+
+// ============================================================================
+// RFC 8017 §7.1.1 RSAES-OAEP-ENCRYPT (SHA-1 / MGF1-SHA1 / empty label)
+// ============================================================================
+
+/// RFC 8017 Appendix B.2.1 MGF1 mask generation function backed by SHA-1.
+pub fun Mgf1Sha1(seed: List[U8], maskLen: I64) -> List[U8] {
+	let out: List[U8] = []
+	var counter: U32 = 0 as U32
+	for out.Len() < maskLen {
+		let blockInput: List[U8] = []
+		var i: I64 = 0
+		for i < seed.Len() {
+			blockInput.Push(seed[i])
+			i += 1
+		}
+		blockInput.Push((counter >> 24 as U32 & 0xFF as U32) as U8)
+		blockInput.Push((counter >> 16 as U32 & 0xFF as U32) as U8)
+		blockInput.Push((counter >> 8 as U32 & 0xFF as U32) as U8)
+		blockInput.Push((counter & 0xFF as U32) as U8)
+		let digest = Sha1Bytes(blockInput)
+		var j: I64 = 0
+		for j < digest.Len() && out.Len() < maskLen {
+			out.Push(digest[j])
+			j += 1
+		}
+		counter = counter + 1 as U32
+	}
+	out
+}
+
+/// Encrypts `message` under `pubKey` using RFC 8017 RSAES-OAEP with SHA-1, MGF1-SHA1,
+/// empty label, and caller-supplied 20-byte `seed`.
+pub fun RsaOaepSha1EncryptWithSeed(pubKey: RsaPublicKey, message: List[U8], seed: List[U8]) -> List[U8] ! String {
+	let hLen: I64 = 20
+	if seed.Len() != hLen {
+		return .Err("mysql: oaep: seed must be exactly 20 bytes")
+	}
+	let k = pubKey.modulus.Len()
+	let mLen = message.Len()
+	if k < 2 * hLen + 2 || mLen > k - 2 * hLen - 2 {
+		return .Err("mysql: oaep: message too long for RSA key size")
+	}
+
+	let lHash = Sha1String("")
+	let psLen = k - mLen - 2 * hLen - 2
+	let db: List[U8] = []
+	var i: I64 = 0
+	for i < lHash.Len() {
+		db.Push(lHash[i])
+		i += 1
+	}
+	i = 0
+	for i < psLen {
+		db.Push(0 as U8)
+		i += 1
+	}
+	db.Push(1 as U8)
+	i = 0
+	for i < mLen {
+		db.Push(message[i])
+		i += 1
+	}
+
+	let dbMask = Mgf1Sha1(seed, k - hLen - 1)
+	let maskedDb = XorEqualLen(db, dbMask)
+	let seedMask = Mgf1Sha1(maskedDb, hLen)
+	let maskedSeed = XorEqualLen(seed, seedMask)
+
+	let em: List[U8] = [0 as U8]
+	i = 0
+	for i < maskedSeed.Len() {
+		em.Push(maskedSeed[i])
+		i += 1
+	}
+	i = 0
+	for i < maskedDb.Len() {
+		em.Push(maskedDb[i])
+		i += 1
+	}
+
+	let m = BigUint.FromBeBytes(em)
+	let n = BigUint.FromBeBytes(pubKey.modulus)
+	let e = BigUint.FromBeBytes(pubKey.exponent)
+	let c = BigUintModPow(m, e, n)
+	.Ok(c.ToBeBytes(k))
+}
+
+/// Encrypts `XOR(password || 0x00, nonce)` with the MySQL server's PEM RSA public key using
+/// RSAES-OAEP-SHA1 and the caller-provided 20-byte random `seed`.
+pub fun EncryptCachingSha2PasswordWithSeed(pubKeyPem: String, password: String, nonce: List[U8], seed: List[U8]) -> List[U8] ! String {
+	let pubKey = try ParseRsaPublicKeyPem(pubKeyPem)
+	let xored = XorPasswordWithNonce(password, nonce)
+	RsaOaepSha1EncryptWithSeed(pubKey, xored, seed)
+}

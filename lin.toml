@@ -1,6 +1,6 @@
 [package]
 name = "mysql"
-version = "0.1.7"
+version = "0.1.8"
 lin = ">=0.21.0"
 entry = "src"
 description = "Pure-Lin MySQL wire protocol client with TLS 1.3 (CLIENT_SSL), mysql_native_password, caching_sha2_password (fast-auth + RSA-OAEP full-auth), prepared statements, transactions, and connection pooling."
