@@ -19,7 +19,9 @@ const RX_COMPACT_THRESHOLD: I64 = 4096
 const MAX_STMT_CACHE: I64 = 64
 
 fun IsIpv4Literal(host: String) -> Bool {
-	if host.Len() < 7 || host.Len() > 15 { return false }
+	if host.Len() < 7 || host.Len() > 15 {
+		return false
+	}
 	var dots: I64 = 0
 	var digits: I64 = 0
 	var octet: I64 = 0
@@ -29,18 +31,26 @@ fun IsIpv4Literal(host: String) -> Bool {
 		let b = host.ByteAt(i)
 		if b >= b'0' && b <= b'9' {
 			digits += 1
-			if digits > 3 { return false }
+			if digits > 3 {
+				return false
+			}
 			if digits == 1 {
 				leadingZero = b == b'0'
 			} else if leadingZero {
 				return false
 			}
 			octet = octet * 10 + (b - b'0') as I64
-			if octet > 255 { return false }
+			if octet > 255 {
+				return false
+			}
 		} else if b == b'.' {
-			if digits == 0 { return false }
+			if digits == 0 {
+				return false
+			}
 			dots += 1
-			if dots > 3 { return false }
+			if dots > 3 {
+				return false
+			}
 			digits = 0
 			octet = 0
 			leadingZero = false
@@ -53,12 +63,14 @@ fun IsIpv4Literal(host: String) -> Bool {
 }
 
 fun IsHexDigitByte(b: U8) -> Bool {
-	b >= b'0' && b <= b'9' || b >= b'a' && b <= b'f' || b >= b'A' && b <= b'F'
+	(b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f') || (b >= b'A' && b <= b'F')
 }
 
 fun IsIpv6Literal(host: String) -> Bool {
 	let n = host.Len()
-	if n < 2 || n > 45 { return false }
+	if n < 2 || n > 45 {
+		return false
+	}
 	var colons: I64 = 0
 	var doubleColons: I64 = 0
 	var groupLen: I64 = 0
@@ -70,9 +82,13 @@ fun IsIpv6Literal(host: String) -> Bool {
 		if b == b':' {
 			colons += 1
 			if i + 1 < n && host.ByteAt(i + 1) == b':' {
-				if i + 2 < n && host.ByteAt(i + 2) == b':' { return false }
+				if i + 2 < n && host.ByteAt(i + 2) == b':' {
+					return false
+				}
 				doubleColons += 1
-				if doubleColons > 1 { return false }
+				if doubleColons > 1 {
+					return false
+				}
 				if groupLen > 0 {
 					groups += 1
 					groupLen = 0
@@ -80,8 +96,12 @@ fun IsIpv6Literal(host: String) -> Bool {
 				i += 2
 				continue
 			}
-			if i == 0 || i == n - 1 { return false }
-			if groupLen == 0 { return false }
+			if i == 0 || i == n - 1 {
+				return false
+			}
+			if groupLen == 0 {
+				return false
+			}
 			groups += 1
 			groupLen = 0
 			i += 1
@@ -96,22 +116,30 @@ fun IsIpv6Literal(host: String) -> Bool {
 				}
 				k -= 1
 			}
-			if lastColon < 0 { return false }
+			if lastColon < 0 {
+				return false
+			}
 			let v4Part = host.Slice(lastColon + 1, n)
-			if !IsIpv4Literal(v4Part) { return false }
+			if !IsIpv4Literal(v4Part) {
+				return false
+			}
 			hasDot = true
 			groups += 2
 			groupLen = 0
 			break
 		} else if IsHexDigitByte(b) {
 			groupLen += 1
-			if groupLen > 4 { return false }
+			if groupLen > 4 {
+				return false
+			}
 			i += 1
 		} else {
 			return false
 		}
 	}
-	if colons == 0 { return false }
+	if colons == 0 {
+		return false
+	}
 	if !hasDot && groupLen > 0 {
 		groups += 1
 	}
@@ -139,12 +167,12 @@ fun GenerateOaepSeedWith(provider: () -> List[U8] ! String) -> List[U8] ! MysqlE
 }
 
 fun GenerateOaepSeed20() -> List[U8] ! MysqlError {
-	GenerateOaepSeedWith(() => {
-		match rand.RandomBytes(20) {
+	GenerateOaepSeedWith { =>
+		match rand.Bytes(20) {
 			.Ok(bs) => .Ok(bs)
 			.Err(e) => .Err(e.ToString())
 		}
-	})
+	}
 }
 
 fun ComputePluginAuthResponse(plugin: String, password: String, nonce: List[U8]) -> List[U8] ! MysqlError {
@@ -190,7 +218,7 @@ def MysqlConn {
 	///
 	/// `maxPayloadBytes <= 0` restores `DEFAULT_MAX_PAYLOAD_BYTES` (64 MiB).
 	pub fun ConnectWithMaxPayload(cfg: MysqlConfig, maxPayloadBytes: I64) -> MysqlConn ! MysqlError {
-		var dialHost = AsciiTrim(cfg.host)
+		let dialHost = AsciiTrim(cfg.host)
 		if dialHost.Len() == 0 {
 			return .Err(MysqlError.New(.InvalidConfig, "mysql: host must not be empty"))
 		}
@@ -212,8 +240,12 @@ def MysqlConn {
 			}
 			net.SocketAddr.New(ips[0], cfg.port as U16)
 		}
-		let connectOpts = net.ConnectOptions{
-			timeout: if cfg.timeoutMs > 0 { time.Duration.FromMillis(cfg.timeoutMs) } else { time.Duration.Zero() }
+		let connectOpts = net.ConnectConfig{
+			timeout: if cfg.timeoutMs > 0 {
+				time.Duration.FromMillis(cfg.timeoutMs)
+			} else {
+				time.Duration.Zero()
+			}
 			noDelay: true
 			keepAlive: false
 		}
@@ -243,7 +275,11 @@ def MysqlConn {
 			inTrans: false
 			deprecateEof: false
 			closed: false
-			maxPayloadBytes: if maxPayloadBytes > 0 { maxPayloadBytes } else { DEFAULT_MAX_PAYLOAD_BYTES }
+			maxPayloadBytes: if maxPayloadBytes > 0 {
+				maxPayloadBytes
+			} else {
+				DEFAULT_MAX_PAYLOAD_BYTES
+			}
 			poolId: 0
 			stmtCache: stmtCache
 			stmtCacheOrder: stmtCacheOrder
@@ -306,18 +342,24 @@ def MysqlConn {
 	///
 	/// Values `<= 0` restore `DEFAULT_MAX_PAYLOAD_BYTES` (64 MiB).
 	pub fun SetMaxPayloadBytes(var self, maxPayloadBytes: I64) {
-		self.maxPayloadBytes = if maxPayloadBytes > 0 { maxPayloadBytes } else { DEFAULT_MAX_PAYLOAD_BYTES }
+		self.maxPayloadBytes = if maxPayloadBytes > 0 {
+			maxPayloadBytes
+		} else {
+			DEFAULT_MAX_PAYLOAD_BYTES
+		}
 	}
 
 	fun UpdateStatusFlags(var self, flags: U16) {
 		self.statusFlags = flags
-		self.inTrans = flags & SERVER_STATUS_IN_TRANS != 0 as U16
+		self.inTrans = (flags & SERVER_STATUS_IN_TRANS) != 0 as U16
 	}
 
 	/// Gracefully sends `COM_QUIT` and closes the underlying transport.
 
 	pub fun Close(var self) {
-		if self.closed { return }
+		if self.closed {
+			return
+		}
 		_ = self.SendPayload(EncodeComQuit(), 0 as U8)
 		self.stream.Close()
 		self.closed = true
@@ -335,7 +377,9 @@ def MysqlConn {
 		if pkt.Len() == 0 {
 			return .Err(MysqlError.New(.Protocol, "mysql: empty ping response"))
 		}
-		if pkt[0] == 0xFF as U8 { return .Err(ParseServerErr(pkt)) }
+		if pkt[0] == 0xFF as U8 {
+			return .Err(ParseServerErr(pkt))
+		}
 		if pkt[0] != 0x00 as U8 {
 			return .Err(MysqlError.New(.Protocol, "mysql: unexpected ping response packet"))
 		}
@@ -374,7 +418,9 @@ def MysqlConn {
 		if pkt.Len() == 0 {
 			return .Err(MysqlError.New(.Protocol, "mysql: empty COM_STMT_PREPARE response"))
 		}
-		if pkt[0] == 0xFF as U8 { return .Err(ParseServerErr(pkt)) }
+		if pkt[0] == 0xFF as U8 {
+			return .Err(ParseServerErr(pkt))
+		}
 		let prepOk = try ParseStmtPrepareOk(pkt)
 
 		let paramDefs: List[ColumnDefinition41] = []

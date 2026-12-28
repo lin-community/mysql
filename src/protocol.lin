@@ -157,7 +157,9 @@ def MysqlValue {
 				.Err(MysqlError.New(.InvalidInput, "mysql: cannot parse Bool from '" + s + "'"))
 			}
 			.Bytes(bs) => {
-				if bs.Len() == 1 { return .Ok(bs[0] != 0 as U8) }
+				if bs.Len() == 1 {
+					return .Ok(bs[0] != 0 as U8)
+				}
 				.Err(MysqlError.New(.InvalidInput, "mysql: cannot convert byte slice to Bool"))
 			}
 		}
@@ -183,7 +185,11 @@ fun IsBinaryColumn(col: ColumnDefinition41) -> Bool {
 		return true
 	}
 	if col.characterSet == CHARSET_BINARY as U16 {
-		if col.columnType == MYSQL_TYPE_TINY_BLOB || col.columnType == MYSQL_TYPE_MEDIUM_BLOB || col.columnType == MYSQL_TYPE_LONG_BLOB || col.columnType == MYSQL_TYPE_BLOB || col.columnType == MYSQL_TYPE_VAR_STRING || col.columnType == MYSQL_TYPE_STRING || col.columnType == MYSQL_TYPE_VARCHAR {
+		if col.columnType == MYSQL_TYPE_TINY_BLOB ||
+				col.columnType == MYSQL_TYPE_MEDIUM_BLOB ||
+				col.columnType == MYSQL_TYPE_LONG_BLOB || col.columnType == MYSQL_TYPE_BLOB ||
+				col.columnType == MYSQL_TYPE_VAR_STRING || col.columnType == MYSQL_TYPE_STRING ||
+				col.columnType == MYSQL_TYPE_VARCHAR {
 			return true
 		}
 	}
@@ -209,10 +215,11 @@ pub fun DecodeTextRow(payload: List[U8], columns: List[ColumnDefinition41]) -> L
 		let raw = rawRes.0
 		pos = rawRes.1
 		let col = columns[i]
-		let isUnsigned = col.flags & COL_FLAG_UNSIGNED != 0 as U16
+		let isUnsigned = (col.flags & COL_FLAG_UNSIGNED) != 0 as U16
 		let ct = col.columnType
 
-		if ct == MYSQL_TYPE_TINY || ct == MYSQL_TYPE_SHORT || ct == MYSQL_TYPE_INT24 || ct == MYSQL_TYPE_LONG || ct == MYSQL_TYPE_LONGLONG || ct == MYSQL_TYPE_YEAR {
+		if ct == MYSQL_TYPE_TINY || ct == MYSQL_TYPE_SHORT || ct == MYSQL_TYPE_INT24 ||
+				ct == MYSQL_TYPE_LONG || ct == MYSQL_TYPE_LONGLONG || ct == MYSQL_TYPE_YEAR {
 			let s = BytesToString(raw)
 			if isUnsigned {
 				match ParseU64String(s) {
@@ -251,7 +258,11 @@ fun DecodeBinaryTemporalDate(payload: List[U8], pos: I64, isDateTime: Bool) -> s
 		return .Err(MysqlError.New(.Protocol, "mysql: binary row: truncated temporal bytes"))
 	}
 	if len == 0 {
-		let zero = if isDateTime { "0000-00-00 00:00:00" } else { "0000-00-00" }
+		let zero = if isDateTime {
+			"0000-00-00 00:00:00"
+		} else {
+			"0000-00-00"
+		}
 		return .Ok(.(zero, p))
 	}
 	if len < 4 {
@@ -261,15 +272,20 @@ fun DecodeBinaryTemporalDate(payload: List[U8], pos: I64, isDateTime: Bool) -> s
 	let month = payload[p + 2] as I64
 	let day = payload[p + 3] as I64
 	let baseDate = FormatPadDigits(year, 4) + "-" + FormatPadDigits(month, 2) + "-" + FormatPadDigits(day, 2)
-	if len == 4 { return .Ok(.(baseDate, p + 4)) }
+	if len == 4 {
+		return .Ok(.(baseDate, p + 4))
+	}
 	if len < 7 {
 		return .Err(MysqlError.New(.Protocol, "mysql: binary row: invalid datetime length"))
 	}
 	let hour = payload[p + 4] as I64
 	let minute = payload[p + 5] as I64
 	let sec = payload[p + 6] as I64
-	let dt = baseDate + " " + FormatPadDigits(hour, 2) + ":" + FormatPadDigits(minute, 2) + ":" + FormatPadDigits(sec, 2)
-	if len == 7 { return .Ok(.(dt, p + 7)) }
+	let dt = baseDate + " " + FormatPadDigits(hour, 2) + ":" + FormatPadDigits(minute, 2) + ":" +
+		FormatPadDigits(sec, 2)
+	if len == 7 {
+		return .Ok(.(dt, p + 7))
+	}
 	if len >= 11 {
 		let micros = try ReadU32Le(payload, p + 7) as I64
 		return .Ok(.(dt + "." + FormatPadDigits(micros, 6), p + len))
@@ -286,7 +302,9 @@ fun DecodeBinaryTime(payload: List[U8], pos: I64) -> struct(String, I64) ! Mysql
 	if p + len > payload.Len() {
 		return .Err(MysqlError.New(.Protocol, "mysql: binary row: truncated TIME bytes"))
 	}
-	if len == 0 { return .Ok(.("00:00:00", p)) }
+	if len == 0 {
+		return .Ok(.("00:00:00", p))
+	}
 	if len < 8 {
 		return .Err(MysqlError.New(.Protocol, "mysql: binary row: invalid TIME length"))
 	}
@@ -297,7 +315,8 @@ fun DecodeBinaryTime(payload: List[U8], pos: I64) -> struct(String, I64) ! Mysql
 	let sec = payload[p + 7] as I64
 	let totalHours = days * 24 + hour
 	let prefix = if isNeg { "-" } else { "" }
-	let base = prefix + FormatPadDigits(totalHours, 2) + ":" + FormatPadDigits(minute, 2) + ":" + FormatPadDigits(sec, 2)
+	let base = prefix + FormatPadDigits(totalHours, 2) + ":" + FormatPadDigits(minute, 2) + ":" +
+		FormatPadDigits(sec, 2)
 	if len >= 12 {
 		let micros = try ReadU32Le(payload, p + 8) as I64
 		return .Ok(.(base + "." + FormatPadDigits(micros, 6), p + len))
@@ -323,7 +342,7 @@ pub fun DecodeBinaryRow(payload: List[U8], columns: List[ColumnDefinition41]) ->
 	for i < numCols {
 		let bitPos = i + 2
 		let nullByte = payload[1 + bitPos / 8]
-		let isNull = nullByte as I64 & 1 << bitPos % 8 != 0
+		let isNull = ((nullByte as I64) & (1 << (bitPos % 8))) != 0
 		if isNull {
 			vals.Push(MysqlValue.Null)
 			i += 1
@@ -331,7 +350,7 @@ pub fun DecodeBinaryRow(payload: List[U8], columns: List[ColumnDefinition41]) ->
 		}
 		let col = columns[i]
 		let ct = col.columnType
-		let isUnsigned = col.flags & COL_FLAG_UNSIGNED != 0 as U16
+		let isUnsigned = (col.flags & COL_FLAG_UNSIGNED) != 0 as U16
 
 		if ct == MYSQL_TYPE_NULL {
 			vals.Push(MysqlValue.Null)
@@ -344,7 +363,11 @@ pub fun DecodeBinaryRow(payload: List[U8], columns: List[ColumnDefinition41]) ->
 			if isUnsigned {
 				vals.Push(MysqlValue.Uint(b as U64))
 			} else {
-				let sv = if b as I64 >= 128 { b as I64 - 256 } else { b as I64 }
+				let sv = if b as I64 >= 128 {
+					b as I64 - 256
+				} else {
+					b as I64
+				}
 				vals.Push(MysqlValue.Int(sv))
 			}
 		} else if ct == MYSQL_TYPE_SHORT || ct == MYSQL_TYPE_YEAR {
@@ -408,7 +431,10 @@ pub fun DecodeBinaryRow(payload: List[U8], columns: List[ColumnDefinition41]) ->
 		i += 1
 	}
 	if pos != payload.Len() {
-		return .Err(MysqlError.New(.Protocol, "mysql: binary row: unexpected trailing bytes (" + FormatI64(payload.Len() - pos) + " extra)"))
+		return .Err(MysqlError.New(
+			.Protocol,
+			"mysql: binary row: unexpected trailing bytes (" + FormatI64(payload.Len() - pos) + " extra)",
+		))
 	}
 	.Ok(vals)
 }

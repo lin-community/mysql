@@ -7,13 +7,13 @@ import std.testing
 fun BenchPacketEncodeDecode(b: ^testing.Bench) {
 	let payload: List[U8] = MakeByteRange(0, 4096)
 	b.SetBytes(payload.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		let framed = EncodePacket(payload, 0 as U8)
 		match DecodePacketPayload(framed, 0) {
 			.Ok(res) => b.Keep(res.0.Len())
 			.Err(_) => b.Keep(0)
 		}
-	})
+	}
 }
 
 @Bench
@@ -26,7 +26,7 @@ fun BenchLenEncRoundTrip(b: ^testing.Bench) {
 		i += 1
 	}
 	b.SetBytes(buf.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		var pos: I64 = 0
 		var acc: U64 = 0 as U64
 		var k: I64 = 0
@@ -48,69 +48,73 @@ fun BenchLenEncRoundTrip(b: ^testing.Bench) {
 			k += 1
 		}
 		b.Keep(acc)
-	})
+	}
 }
 
 @Bench
 fun BenchDecodeTextRow(b: ^testing.Bench) {
-	let cols: List[ColumnDefinition41] = [ColumnDefinition41{
-		catalog: "def"
-		schema: "db"
-		table: "t"
-		orgTable: "t"
-		name: "id"
-		orgName: "id"
-		characterSet: 63 as U16
-		columnLength: 20 as U32
-		columnType: MYSQL_TYPE_LONGLONG
-		flags: 0 as U16
-		decimals: 0 as U8
-	}, ColumnDefinition41{
-		catalog: "def"
-		schema: "db"
-		table: "t"
-		orgTable: "t"
-		name: "name"
-		orgName: "name"
-		characterSet: 45 as U16
-		columnLength: 255 as U32
-		columnType: MYSQL_TYPE_VAR_STRING
-		flags: 0 as U16
-		decimals: 0 as U8
-	}, ColumnDefinition41{
-		catalog: "def"
-		schema: "db"
-		table: "t"
-		orgTable: "t"
-		name: "price"
-		orgName: "price"
-		characterSet: 63 as U16
-		columnLength: 8 as U32
-		columnType: MYSQL_TYPE_DOUBLE
-		flags: 0 as U16
-		decimals: 0 as U8
-	}]
+	let cols: List[ColumnDefinition41] = [
+		ColumnDefinition41{
+			catalog: "def"
+			schema: "db"
+			table: "t"
+			orgTable: "t"
+			name: "id"
+			orgName: "id"
+			characterSet: 63 as U16
+			columnLength: 20 as U32
+			columnType: MYSQL_TYPE_LONGLONG
+			flags: 0 as U16
+			decimals: 0 as U8
+		},
+		ColumnDefinition41{
+			catalog: "def"
+			schema: "db"
+			table: "t"
+			orgTable: "t"
+			name: "name"
+			orgName: "name"
+			characterSet: 45 as U16
+			columnLength: 255 as U32
+			columnType: MYSQL_TYPE_VAR_STRING
+			flags: 0 as U16
+			decimals: 0 as U8
+		},
+		ColumnDefinition41{
+			catalog: "def"
+			schema: "db"
+			table: "t"
+			orgTable: "t"
+			name: "price"
+			orgName: "price"
+			characterSet: 63 as U16
+			columnLength: 8 as U32
+			columnType: MYSQL_TYPE_DOUBLE
+			flags: 0 as U16
+			decimals: 0 as U8
+		},
+	]
 	let payload: List[U8] = []
 	WriteLenEncString(payload, "123456789")
 	WriteLenEncString(payload, "alice@example.com")
 	WriteLenEncString(payload, "19.95")
 	b.SetBytes(payload.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		match DecodeTextRow(payload, cols) {
 			.Ok(vals) => b.Keep(vals.Len())
 			.Err(_) => b.Keep(0)
 		}
-	})
+	}
 }
 
 @Bench
 fun BenchCachingSha2AuthScramble(b: ^testing.Bench) {
 	let nonce = MakeByteRange(0x31, 20)
 	b.SetBytes(20)
-	b.Iter(() => {
+	b.Iter { =>
 		let resp = ScrambleCachingSha2("correct-horse-battery-staple", nonce)
 		b.Keep(resp.Len())
-	})
+	}
 }
 
 struct BenchTransportHolder {
@@ -126,7 +130,7 @@ fun BenchPlainTransportWrite1KB(b: ^testing.Bench) {
 	let port = listener.Port() as U16
 	let accepted = Channel[Bool].New(1)
 	let drainTask = spawn {
-		var srv = match listener.Accept() {
+		let srv = match listener.Accept() {
 			.Ok(s) => s
 			.Err(_) => {
 				_ = accepted <- false
@@ -140,7 +144,9 @@ fun BenchPlainTransportWrite1KB(b: ^testing.Bench) {
 			buf.Clear()
 			match s.Read(buf, 16384) {
 				.Ok(n) => {
-					if n == 0 { break }
+					if n == 0 {
+						break
+					}
 				}
 				.Err(_) => break
 			}
@@ -148,7 +154,7 @@ fun BenchPlainTransportWrite1KB(b: ^testing.Bench) {
 		s.Close()
 		true
 	}
-	var tcp = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port)) {
+	let tcp = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port)) {
 		.Ok(s) => s
 		.Err(_) => {
 			var l = listener
@@ -162,12 +168,12 @@ fun BenchPlainTransportWrite1KB(b: ^testing.Bench) {
 	let holder = box BenchTransportHolder{ tr: Transport.Plain(tcp) }
 	let payload = MakeByteRange(0, 1024)
 	b.SetBytes(payload.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		match (*holder).tr.WriteAll(payload.AsSlice()) {
 			.Ok(_) => b.Keep(payload.Len())
 			.Err(_) => b.Keep(0)
 		}
-	})
+	}
 	(*holder).tr.Close()
 	var l = listener
 	l.Close()

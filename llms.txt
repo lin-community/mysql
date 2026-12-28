@@ -1,4 +1,4 @@
-# Lin Programming Language — LLM Reference (lin 0.21.0)
+# Lin Programming Language — LLM Reference (lin 0.22.0-dev)
 
 > Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
 
@@ -13,7 +13,7 @@
 - **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
 - **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
 
-## Module `src` [Requires: `HAS_NET`]
+## Module `mysql` [Requires: `HAS_NET`]
 Pure-Lin MySQL authentication primitives: FIPS 180-4 SHA-1, `mysql_native_password`,
 - `pub fun StringToBytes(s: String) -> List[U8]` — Converts a `String` into a fresh `List[U8]` byte buffer (preserving arbitrary raw bytes).
 - `pub fun BytesToString(bytes: List[U8]) -> String` — Converts a `List[U8]` byte buffer into a `String`.
@@ -67,6 +67,23 @@ Pure-Lin MySQL authentication primitives: FIPS 180-4 SHA-1, `mysql_native_passwo
 - `pub fun MysqlConn.Commit(var self) -> Result[Unit,MysqlError]` — Commits the current SQL transaction (`COMMIT`).
 - `pub fun MysqlConn.Rollback(var self) -> Result[Unit,MysqlError]` — Rolls back the current SQL transaction (`ROLLBACK`).
 - `pub fun ParseDsn(dsn: String) -> Result[MysqlConfig,MysqlError]` — Parses a `mysql://[user[:password]@]host[:port][/database][?charset=...&timeout=...]` DSN.
+- `pub fun MysqlTypeName(columnType: U8) -> String` — Converts a MySQL wire column type code into a readable type name.
+- `pub fun DbValueToMysql(v: db.DbValue) -> MysqlValue` — Converts a `db.DbValue` into a `MysqlValue`.
+- `pub fun MysqlValueToDb(v: MysqlValue) -> db.DbValue` — Converts a `MysqlValue` into a `db.DbValue`.
+- `pub fun ConvertMysqlParams(params: List[db.DbValue]) -> List[MysqlValue]` — Pre-allocates and converts a slice of `db.DbValue` parameters into `List[MysqlValue]`.
+- `pub fun ConvertMysqlResult(res: QueryResult, limits: db.DbLimits) -> Result[db.QueryResult,db.DbError]` — Converts a `QueryResult` into a unified `db.QueryResult`, sharing one column index across rows.
+- `pub fun ConvertMysqlExecResult(res: ExecResult) -> db.ExecResult` — Converts an `ExecResult` into a unified `db.ExecResult`.
+- `pub fun MapMysqlError(err: MysqlError) -> db.DbError` — Maps a `MysqlError` into a structured `db.DbError`.
+- `pub struct MysqlPoolConn { /* private fields */ }` — Pooled MySQL connection wrapper implementing `db.DbConn`.
+- `pub fun MysqlPoolConn.QueryParams(self, sql: String, params: List[db.DbValue]) -> Result[db.QueryResult,db.DbError]`
+- `pub fun MysqlPoolConn.ExecParams(self, sql: String, params: List[db.DbValue]) -> Result[db.ExecResult,db.DbError]`
+- `pub fun MysqlPoolConn.Begin(self) -> Result[Unit,db.DbError]`
+- `pub fun MysqlPoolConn.Commit(self) -> Result[Unit,db.DbError]`
+- `pub fun MysqlPoolConn.Rollback(self) -> Result[Unit,db.DbError]`
+- `pub fun MysqlPoolConn.Close(self)`
+- `pub fun WrapPool(pool: MysqlPool, limits: db.DbLimits) -> db.Database` — Wraps an existing `MysqlPool` into a unified `db.Database` handle with explicit `limits`.
+- `pub fun OpenDatabaseWithLimits(dsn: String, maxOpen: I64, maxIdle: I64, limits: db.DbLimits) -> Result[db.Database,db.DbError]` — Opens a MySQL-backed `db.Database` using `MysqlPool.FromDsnWithLimits` and explicit `limits`.
+- `pub fun OpenDatabase(dsn: String, maxOpen: I64, maxIdle: I64) -> Result[db.Database,db.DbError]` — Opens a MySQL-backed `db.Database` using `MysqlPool.FromDsnWithLimits` and default `db.DbLimits`.
 - `pub enum MysqlErrorKind { InvalidInput InvalidConfig Protocol Auth Crypto Server LimitExceeded Timeout Io Closed Unsupported Internal }` — Category of an error returned by `mysql` client, pool, or codec operations.
 - `pub fun MysqlErrorKind.Eq(self, other: MysqlErrorKind) -> Bool`
 - `pub fun MysqlErrorKind.ToString(self) -> String`

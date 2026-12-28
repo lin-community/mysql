@@ -8,7 +8,9 @@ pub fun EncodeComStmtExecute(stmtId: U32, params: List[MysqlValue]) -> List[U8] 
 	WriteU32Le(out, 1 as U32) // iteration_count = 1
 
 	let numParams = params.Len()
-	if numParams == 0 { return out }
+	if numParams == 0 {
+		return out
+	}
 
 	// Null bitmap: (numParams + 7) / 8 bytes (0-bit offset for execute request).
 	let bitmapLen = (numParams + 7) / 8
@@ -22,7 +24,7 @@ pub fun EncodeComStmtExecute(stmtId: U32, params: List[MysqlValue]) -> List[U8] 
 	for i < numParams {
 		if params[i].IsNull() {
 			let byteIdx = i / 8
-			let bitMask = (1 << i % 8) as U8
+			let bitMask = (1 << (i % 8)) as U8
 			bitmap.Set(byteIdx, bitmap[byteIdx] | bitMask)
 		}
 		i += 1
@@ -144,7 +146,12 @@ fun BuildColumnIndexMaps(columns: List[ColumnDefinition41]) -> struct(Map[String
 }
 
 /// Creates a `MysqlRow` pre-indexed by column name.
-fun MakeMysqlRow(columns: List[ColumnDefinition41], values: List[MysqlValue], exact: Map[String, I64], fold: Map[String, I64]) -> MysqlRow {
+fun MakeMysqlRow(
+	columns: List[ColumnDefinition41],
+	values: List[MysqlValue],
+	exact: Map[String, I64],
+	fold: Map[String, I64],
+) -> MysqlRow {
 	MysqlRow{
 		columns: columns
 		values: values
@@ -184,14 +191,18 @@ def MysqlRow {
 		}
 		var i: I64 = 0
 		for i < self.columns.Len() {
-			if self.columns[i].name == name { return .Some(i) }
+			if self.columns[i].name == name {
+				return .Some(i)
+			}
 			i += 1
 		}
 		let n = name.Len()
 		i = 0
 		for i < self.columns.Len() {
 			let colName = self.columns[i].name
-			if colName.Len() == n && AsciiEqualFold(colName, name) { return .Some(i) }
+			if colName.Len() == n && AsciiEqualFold(colName, name) {
+				return .Some(i)
+			}
 			i += 1
 		}
 		.None
@@ -200,7 +211,9 @@ def MysqlRow {
 	/// Returns the `MysqlValue` at column index `idx`, or `.None` if out of bounds.
 
 	pub fun Get(self, idx: I64) -> ?MysqlValue {
-		if idx < 0 || idx >= self.values.Len() { return .None }
+		if idx < 0 || idx >= self.values.Len() {
+			return .None
+		}
 		.Some(self.values[idx])
 	}
 
@@ -423,19 +436,29 @@ fun ParseCharsetOption(name: String) -> ?U8 {
 	if low == "utf8mb4" || low == "utf8mb4_general_ci" {
 		return .Some(CHARSET_UTF8MB4_GENERAL_CI)
 	}
-	if low == "utf8mb4_unicode_ci" { return .Some(CHARSET_UTF8MB4_UNICODE_CI) }
-	if low == "utf8mb4_0900_ai_ci" { return .Some(CHARSET_UTF8MB4_0900_AI_CI) }
+	if low == "utf8mb4_unicode_ci" {
+		return .Some(CHARSET_UTF8MB4_UNICODE_CI)
+	}
+	if low == "utf8mb4_0900_ai_ci" {
+		return .Some(CHARSET_UTF8MB4_0900_AI_CI)
+	}
 	if low == "utf8" || low == "utf8mb3" || low == "utf8_general_ci" {
 		return .Some(CHARSET_UTF8_GENERAL_CI)
 	}
 	if low == "latin1" || low == "latin1_swedish_ci" {
 		return .Some(CHARSET_LATIN1_SWEDISH_CI)
 	}
-	if low == "ascii" { return .Some(CHARSET_ASCII_GENERAL_CI) }
-	if low == "binary" { return .Some(CHARSET_BINARY) }
+	if low == "ascii" {
+		return .Some(CHARSET_ASCII_GENERAL_CI)
+	}
+	if low == "binary" {
+		return .Some(CHARSET_BINARY)
+	}
 	match ParseI64String(low) {
 		.Some(v) => {
-			if v >= 1 && v <= 255 { return .Some(v as U8) }
+			if v >= 1 && v <= 255 {
+				return .Some(v as U8)
+			}
 			.None
 		}
 		.None => .None
@@ -445,7 +468,9 @@ fun ParseCharsetOption(name: String) -> ?U8 {
 fun LastIndexOfByte(s: String, target: U8) -> I64 {
 	var i = s.Len() - 1
 	for i >= 0 {
-		if s.ByteAt(i) == target { return i }
+		if s.ByteAt(i) == target {
+			return i
+		}
 		i -= 1
 	}
 	-1
@@ -454,7 +479,9 @@ fun LastIndexOfByte(s: String, target: U8) -> I64 {
 fun IndexOfByte(s: String, target: U8, from: I64) -> I64 {
 	var i = if from < 0 { 0 } else { from }
 	for i < s.Len() {
-		if s.ByteAt(i) == target { return i }
+		if s.ByteAt(i) == target {
+			return i
+		}
 		i += 1
 	}
 	-1

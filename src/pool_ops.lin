@@ -2,10 +2,6 @@
 
 import std.net
 
-import std.rand
-
-import std.time
-
 import tls
 
 def MysqlConn {
@@ -15,7 +11,9 @@ def MysqlConn {
 		if pkt.Len() == 0 {
 			return .Err(MysqlError.Client("mysql: empty query response"))
 		}
-		if pkt[0] == 0xFF as U8 { return .Err(ParseServerErr(pkt)) }
+		if pkt[0] == 0xFF as U8 {
+			return .Err(ParseServerErr(pkt))
+		}
 		if pkt[0] == 0x00 as U8 {
 			if let .Ok(ok) = ParseOkPacket(pkt, true) {
 				self.UpdateStatusFlags(ok.statusFlags)
@@ -53,13 +51,19 @@ def MysqlConn {
 			if rp.Len() == 0 {
 				return .Err(MysqlError.New(.Protocol, "mysql: empty row packet"))
 			}
-			if rp[0] == 0xFF as U8 { return .Err(ParseServerErr(rp)) }
+			if rp[0] == 0xFF as U8 {
+				return .Err(ParseServerErr(rp))
+			}
 			if self.IsRowTerminator(rp) {
 				endStatus = self.ParseRowTerminatorStatus(rp)
 				self.UpdateStatusFlags(endStatus)
 				break
 			}
-			let vals = if binary { try DecodeBinaryRow(rp, columns) } else { try DecodeTextRow(rp, columns) }
+			let vals = if binary {
+				try DecodeBinaryRow(rp, columns)
+			} else {
+				try DecodeTextRow(rp, columns)
+			}
 			rows.Push(MakeMysqlRow(columns, vals, colIndex, colIndexFold))
 		}
 		try self.DrainMoreResults(endStatus)

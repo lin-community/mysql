@@ -1,0 +1,218 @@
+//! Pure value, column, result, and error conversions between `lin-community/mysql` and `lin-community/db`.
+
+import db
+
+/// Maximum signed 64-bit integer value (`I64::MAX`) expressed as `U64`.
+const MAX_I64_AS_U64: U64 = 9223372036854775807 as U64
+
+/// Converts a MySQL wire column type code into a readable type name.
+pub fun MysqlTypeName(columnType: U8) -> String {
+	if columnType == MYSQL_TYPE_DECIMAL || columnType == MYSQL_TYPE_NEWDECIMAL {
+		return "decimal"
+	}
+	if columnType == MYSQL_TYPE_TINY {
+		return "tinyint"
+	}
+	if columnType == MYSQL_TYPE_SHORT {
+		return "smallint"
+	}
+	if columnType == MYSQL_TYPE_INT24 {
+		return "mediumint"
+	}
+	if columnType == MYSQL_TYPE_LONG {
+		return "int"
+	}
+	if columnType == MYSQL_TYPE_LONGLONG {
+		return "bigint"
+	}
+	if columnType == MYSQL_TYPE_FLOAT {
+		return "float"
+	}
+	if columnType == MYSQL_TYPE_DOUBLE {
+		return "double"
+	}
+	if columnType == MYSQL_TYPE_NULL {
+		return "null"
+	}
+	if columnType == MYSQL_TYPE_TIMESTAMP {
+		return "timestamp"
+	}
+	if columnType == MYSQL_TYPE_DATE {
+		return "date"
+	}
+	if columnType == MYSQL_TYPE_TIME {
+		return "time"
+	}
+	if columnType == MYSQL_TYPE_DATETIME {
+		return "datetime"
+	}
+	if columnType == MYSQL_TYPE_YEAR {
+		return "year"
+	}
+	if columnType == MYSQL_TYPE_JSON {
+		return "json"
+	}
+	if columnType == MYSQL_TYPE_BIT {
+		return "bit"
+	}
+	if columnType == MYSQL_TYPE_TINY_BLOB || columnType == MYSQL_TYPE_MEDIUM_BLOB ||
+			columnType == MYSQL_TYPE_LONG_BLOB || columnType == MYSQL_TYPE_BLOB {
+		return "blob"
+	}
+	if columnType == MYSQL_TYPE_VARCHAR || columnType == MYSQL_TYPE_VAR_STRING {
+		return "varchar"
+	}
+	if columnType == MYSQL_TYPE_STRING {
+		return "char"
+	}
+	if columnType == MYSQL_TYPE_ENUM {
+		return "enum"
+	}
+	if columnType == MYSQL_TYPE_SET {
+		return "set"
+	}
+	if columnType == MYSQL_TYPE_GEOMETRY {
+		return "geometry"
+	}
+	"unknown"
+}
+
+/// Converts a `db.DbValue` into a `MysqlValue`.
+pub fun DbValueToMysql(v: db.DbValue) -> MysqlValue {
+	match v {
+		.Null => .Null
+		.Bool(b) => .Bool(b)
+		.Int(n) => .Int(n)
+		.Float(f) => .Float(f)
+		.Text(s) => .Text(s)
+		.Bytes(bs) => .Bytes(bs)
+	}
+}
+
+/// Converts a `MysqlValue` into a `db.DbValue`.
+///
+/// `MysqlValue.Uint(u)` converts to `db.DbValue.Int` when `u <= I64::MAX`,
+/// and preserves full precision as decimal `db.DbValue.Text` otherwise.
+pub fun MysqlValueToDb(v: MysqlValue) -> db.DbValue {
+	match v {
+		.Null => .Null
+		.Bool(b) => .Bool(b)
+		.Int(n) => .Int(n)
+		.Uint(u) => {
+			if u <= MAX_I64_AS_U64 {
+				.Int(u as I64)
+			} else {
+				.Text(u.ToString())
+			}
+		}
+		.Float(f) => .Float(f)
+		.Text(s) => .Text(s)
+		.Bytes(bs) => .Bytes(bs)
+	}
+}
+
+/// Pre-allocates and converts a slice of `db.DbValue` parameters into `List[MysqlValue]`.
+pub fun ConvertMysqlParams(params: List[db.DbValue]) -> List[MysqlValue] {
+	let n = params.Len()
+	let out = List[MysqlValue].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push(DbValueToMysql(params[i]))
+		i += 1
+	}
+	out
+}
+
+/// Converts a `QueryResult` into a unified `db.QueryResult`, sharing one column index across rows.
+pub fun ConvertMysqlResult(res: QueryResult, limits: db.DbLimits) -> db.QueryResult ! db.DbError {
+	let rowCount = res.rows.Len()
+	try db.CheckRowCount(rowCount, limits)
+	let colCount = res.columns.Len()
+	let cols = List[db.ColumnMeta].WithCapacity(colCount)
+	var ci: I64 = 0
+	for ci < colCount {
+		let c = res.columns[ci]
+		cols.Push(db.ColumnMeta{ name: c.name; typeName: MysqlTypeName(c.columnType) })
+		ci += 1
+	}
+	let colIndex = db.BuildColumnIndex(cols)
+	let rows = List[db.Row].WithCapacity(rowCount)
+	var ri: I64 = 0
+	for ri < rowCount {
+		let srcVals = res.rows[ri].values
+		let vn = srcVals.Len()
+		let vals = List[db.DbValue].WithCapacity(vn)
+		var vi: I64 = 0
+		for vi < vn {
+			vals.Push(MysqlValueToDb(srcVals[vi]))
+			vi += 1
+		}
+		rows.Push(db.Row.NewWithIndex(cols, colIndex, vals))
+		ri += 1
+	}
+	.Ok(db.QueryResult{ columns: cols; rows: rows; rowsAffected: 0 })
+}
+
+/// Converts an `ExecResult` into a unified `db.ExecResult`.
+pub fun ConvertMysqlExecResult(res: ExecResult) -> db.ExecResult {
+	let affected = if res.affectedRows <= MAX_I64_AS_U64 {
+		res.affectedRows as I64
+	} else {
+		9223372036854775807
+	}
+	let lastId = if res.lastInsertId <= MAX_I64_AS_U64 {
+		res.lastInsertId as I64
+	} else {
+		9223372036854775807
+	}
+	db.ExecResult{ rowsAffected: affected; lastInsertId: lastId }
+}
+
+/// Maps a `MysqlError` into a structured `db.DbError`.
+pub fun MapMysqlError(err: MysqlError) -> db.DbError {
+	let codeNum = err.code as I64
+	let codeStr = if codeNum > 0 {
+		codeNum.ToString()
+	} else {
+		err.sqlState
+	}
+	let state = err.sqlState
+	let kind = if codeNum == 1062 || codeNum == 1451 || codeNum == 1452 || codeNum == 1048 ||
+			codeNum == 3819 || state.StartsWith("23") {
+		db.DbErrorKind.Constraint
+	} else if codeNum == 1044 || codeNum == 1045 || codeNum == 1142 || state.StartsWith("28") {
+		db.DbErrorKind.Auth
+	} else if codeNum == 2002 || codeNum == 2003 || codeNum == 2006 || codeNum == 2013 ||
+			codeNum == 1040 || state.StartsWith("08") {
+		db.DbErrorKind.Connect
+	} else if codeNum > 0 {
+		db.DbErrorKind.Query
+	} else {
+		match err.kind {
+			.Auth => db.DbErrorKind.Auth
+			.Closed => db.DbErrorKind.ConnClosed
+			.Timeout => db.DbErrorKind.Timeout
+			.LimitExceeded => db.DbErrorKind.LimitExceeded
+			.InvalidConfig => db.DbErrorKind.InvalidConfig
+			.Io => if err.message.Contains("closed") {
+				db.DbErrorKind.ConnClosed
+			} else if err.message.Contains("timeout") || err.message.Contains("timed out") {
+				db.DbErrorKind.Timeout
+			} else if err.message.Contains("connect") {
+				db.DbErrorKind.Connect
+			} else {
+				db.DbErrorKind.Io
+			}
+			_ => if err.message.Contains("closed") {
+				db.DbErrorKind.ConnClosed
+			} else if err.message.Contains("timeout") || err.message.Contains("timed out") {
+				db.DbErrorKind.Timeout
+			} else if err.message.Contains("connect") {
+				db.DbErrorKind.Connect
+			} else {
+				db.DbErrorKind.Query
+			}
+		}
+	}
+	db.DbError{ kind: kind; code: codeStr; message: err.ToString() }
+}

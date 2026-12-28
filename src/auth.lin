@@ -18,22 +18,15 @@ pub fun StringToBytes(s: String) -> List[U8] {
 
 /// Converts a `List[U8]` byte buffer into a `String`.
 pub fun BytesToString(bytes: List[U8]) -> String {
-	if bytes.Len() == 0 { return "" }
+	if bytes.Len() == 0 {
+		return ""
+	}
 	String.FromBytes(bytes[0..bytes.Len()])
 }
 
 /// Returns a lowercase hex representation of `bytes`.
 pub fun HexEncodeBytes(bytes: List[U8]) -> String {
-	let hex = "0123456789abcdef"
-	let sb = StringBuilder.New()
-	var i: I64 = 0
-	for i < bytes.Len() {
-		let v = bytes[i] as I64
-		sb.AppendByte(hex.ByteAt(v >> 4 & 15))
-		sb.AppendByte(hex.ByteAt(v & 15))
-		i += 1
-	}
-	sb.Build()
+	encoding.HexEncode(bytes.AsSlice())
 }
 
 fun ConcatBytes(a: List[U8], b: List[U8]) -> List[U8] {
@@ -46,7 +39,9 @@ fun ConcatBytes(a: List[U8], b: List[U8]) -> List[U8] {
 fun SliceBytes(src: List[U8], start: I64, end: I64) -> List[U8] {
 	let first: I64 = if start < 0 { 0 } else { start }
 	let limit = if end > src.Len() { src.Len() } else { end }
-	if limit <= first { return List[U8].WithCapacity(0) }
+	if limit <= first {
+		return List[U8].WithCapacity(0)
+	}
 	let out: List[U8] = List[U8].WithCapacity(limit - first)
 	out.AppendSlice(src[first..limit])
 	out
@@ -54,13 +49,17 @@ fun SliceBytes(src: List[U8], start: I64, end: I64) -> List[U8] {
 
 /// Appends all bytes of a `String` payload to `dst` in one bulk copy.
 fun AppendStringBytes(dst: List[U8], s: String) {
-	if s.Len() == 0 { return }
+	if s.Len() == 0 {
+		return
+	}
 	dst.AppendSlice(s.Bytes())
 }
 
 /// Appends all bytes of `src` to `dst` in one bulk copy.
 fun AppendBytes(dst: List[U8], src: List[U8]) {
-	if src.Len() == 0 { return }
+	if src.Len() == 0 {
+		return
+	}
 	dst.AppendAll(src)
 }
 
@@ -80,16 +79,20 @@ fun XorEqualLen(a: List[U8], b: List[U8]) -> List[U8] {
 // ============================================================================
 
 fun Sha1Rotl32(x: U64, n: U64) -> U64 {
-	let v = x & 0xFFFFFFFF as U64
-	(v << n | v >> 32 as U64 - n) & 0xFFFFFFFF as U64
+	let v = x & (0xFFFFFFFF as U64)
+	((v << n) | (v >> (32 as U64 - n))) & (0xFFFFFFFF as U64)
 }
 
 fun Sha1PaddedByte(data: List[U8], msgLen: I64, totalBytes: I64, bitLen: U64, idx: I64) -> U8 {
-	if idx < msgLen { return data[idx] }
-	if idx == msgLen { return 0x80 as U8 }
+	if idx < msgLen {
+		return data[idx]
+	}
+	if idx == msgLen {
+		return 0x80 as U8
+	}
 	if idx >= totalBytes - 8 {
 		let shift = ((totalBytes - 1 - idx) * 8) as U64
-		return (bitLen >> shift & 0xFF as U64) as U8
+		return ((bitLen >> shift) & (0xFF as U64)) as U8
 	}
 	0 as U8
 }
@@ -119,7 +122,7 @@ pub fun Sha1Bytes(data: List[U8]) -> List[U8] {
 			let b1 = Sha1PaddedByte(data, msgLen, totalBytes, bitLen, off + 1) as U64
 			let b2 = Sha1PaddedByte(data, msgLen, totalBytes, bitLen, off + 2) as U64
 			let b3 = Sha1PaddedByte(data, msgLen, totalBytes, bitLen, off + 3) as U64
-			words[t] = b0 << 24 as U64 | b1 << 16 as U64 | b2 << 8 as U64 | b3
+			words[t] = (b0 << (24 as U64)) | (b1 << (16 as U64)) | (b2 << (8 as U64)) | b3
 			t += 1
 		}
 		t = 16
@@ -139,13 +142,13 @@ pub fun Sha1Bytes(data: List[U8]) -> List[U8] {
 			var f: U64 = 0 as U64
 			var k: U64 = 0 as U64
 			if t < 20 {
-				f = b & c | (b ^ mask32) & d
+				f = (b & c) | ((b ^ mask32) & d)
 				k = 0x5A827999 as U64
 			} else if t < 40 {
 				f = b ^ c ^ d
 				k = 0x6ED9EBA1 as U64
 			} else if t < 60 {
-				f = b & c | b & d | c & d
+				f = (b & c) | (b & d) | (c & d)
 				k = 0x8F1BBCDC as U64
 			} else {
 				f = b ^ c ^ d
@@ -171,10 +174,10 @@ pub fun Sha1Bytes(data: List[U8]) -> List[U8] {
 	let out: List[U8] = []
 	let hs = [h0, h1, h2, h3, h4]
 	for hv in hs {
-		out.Push((hv >> 24 as U64 & 0xFF as U64) as U8)
-		out.Push((hv >> 16 as U64 & 0xFF as U64) as U8)
-		out.Push((hv >> 8 as U64 & 0xFF as U64) as U8)
-		out.Push((hv & 0xFF as U64) as U8)
+		out.Push(((hv >> (24 as U64)) & (0xFF as U64)) as U8)
+		out.Push(((hv >> (16 as U64)) & (0xFF as U64)) as U8)
+		out.Push(((hv >> (8 as U64)) & (0xFF as U64)) as U8)
+		out.Push((hv & (0xFF as U64)) as U8)
 	}
 	out
 }
@@ -271,7 +274,9 @@ pub fun XorPasswordWithNonce(password: String, nonce: List[U8]) -> List[U8] {
 	let plain = StringToBytes(password)
 	plain.Push(0 as U8)
 	let nLen = nonce.Len()
-	if nLen == 0 { return plain }
+	if nLen == 0 {
+		return plain
+	}
 	let out: List[U8] = []
 	var i: I64 = 0
 	for i < plain.Len() {
@@ -322,7 +327,7 @@ def BigUint {
 			var count: I64 = 0
 			for count < 4 && pos > 0 {
 				pos -= 1
-				word = word | bytes[pos] as U32 << shift
+				word = word | ((bytes[pos] as U32) << shift)
 				shift = shift + 8 as U32
 				count += 1
 			}
@@ -347,7 +352,7 @@ def BigUint {
 			let w = self.limbs[limbIdx]
 			var bIdx: I64 = 0
 			for bIdx < 4 && outPos >= 0 {
-				let b = (w >> (bIdx * 8) as U32 & 0xFF as U32) as U8
+				let b = ((w >> ((bIdx * 8) as U32)) & (0xFF as U32)) as U8
 				out.Set(outPos, b)
 				outPos -= 1
 				bIdx += 1
@@ -379,11 +384,13 @@ def BigUint {
 
 	pub fun BitLen(self) -> I64 {
 		let n = self.limbs.Len()
-		if n == 0 { return 0 }
+		if n == 0 {
+			return 0
+		}
 		var top = self.limbs[n - 1]
 		var bits: I64 = (n - 1) * 32
 		for top != 0 as U32 {
-			top = top >> 1 as U32
+			top = top >> (1 as U32)
 			bits += 1
 		}
 		bits
@@ -394,12 +401,20 @@ def BigUint {
 pub fun BigUintCmp(a: BigUint, b: BigUint) -> I64 {
 	let na = a.limbs.Len()
 	let nb = b.limbs.Len()
-	if na < nb { return -1 }
-	if na > nb { return 1 }
+	if na < nb {
+		return -1
+	}
+	if na > nb {
+		return 1
+	}
 	var i = na - 1
 	for i >= 0 {
-		if a.limbs[i] < b.limbs[i] { return -1 }
-		if a.limbs[i] > b.limbs[i] { return 1 }
+		if a.limbs[i] < b.limbs[i] {
+			return -1
+		}
+		if a.limbs[i] > b.limbs[i] {
+			return 1
+		}
 		i -= 1
 	}
 	0
@@ -430,8 +445,8 @@ fun BigUintShr1InPlace(limbs: List[U32]) {
 	var i = limbs.Len() - 1
 	for i >= 0 {
 		let v = limbs[i]
-		let nextCarry = (v & 1 as U32) << 31 as U32
-		limbs.Set(i, v >> 1 as U32 | carry)
+		let nextCarry = (v & (1 as U32)) << (31 as U32)
+		limbs.Set(i, (v >> (1 as U32)) | carry)
 		carry = nextCarry
 		i -= 1
 	}
@@ -439,7 +454,9 @@ fun BigUintShr1InPlace(limbs: List[U32]) {
 }
 
 fun BigUintShl(a: BigUint, bits: I64) -> BigUint {
-	if a.IsZero() || bits <= 0 { return a.Clone() }
+	if a.IsZero() || bits <= 0 {
+		return a.Clone()
+	}
 	let wordShift = bits / 32
 	let bitShift = bits % 32
 	let out: List[U32] = []
@@ -461,7 +478,7 @@ fun BigUintShl(a: BigUint, bits: I64) -> BigUint {
 		i = 0
 		for i < a.limbs.Len() {
 			let v = a.limbs[i]
-			out.Push(v << lshift | carry)
+			out.Push((v << lshift) | carry)
 			carry = v >> rshift
 			i += 1
 		}
@@ -475,7 +492,9 @@ fun BigUintShl(a: BigUint, bits: I64) -> BigUint {
 
 /// Multiplies two `BigUint` values (`a * b`).
 pub fun BigUintMul(a: BigUint, b: BigUint) -> BigUint {
-	if a.IsZero() || b.IsZero() { return BigUint.Zero() }
+	if a.IsZero() || b.IsZero() {
+		return BigUint.Zero()
+	}
 	let na = a.limbs.Len()
 	let nb = b.limbs.Len()
 	let out: List[U32] = []
@@ -493,7 +512,7 @@ pub fun BigUintMul(a: BigUint, b: BigUint) -> BigUint {
 		for j < nb {
 			let prod = ai * b.limbs[j] as U64 + out[i + j] as U64 + carry
 			out.Set(i + j, (prod & mask32) as U32)
-			carry = prod >> 32 as U64
+			carry = prod >> (32 as U64)
 			j += 1
 		}
 		out.Set(i + nb, (out[i + nb] as U64 + carry) as U32)
@@ -505,8 +524,12 @@ pub fun BigUintMul(a: BigUint, b: BigUint) -> BigUint {
 
 /// Computes `a mod m`. Returns `0` if `m == 0`.
 pub fun BigUintMod(a: BigUint, m: BigUint) -> BigUint {
-	if m.IsZero() { return BigUint.Zero() }
-	if BigUintCmp(a, m) < 0 { return a.Clone() }
+	if m.IsZero() {
+		return BigUint.Zero()
+	}
+	if BigUintCmp(a, m) < 0 {
+		return a.Clone()
+	}
 	let shift = a.BitLen() - m.BitLen()
 	let rem = a.Clone()
 	let div = BigUintShl(m, shift)

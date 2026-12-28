@@ -1,10 +1,10 @@
 import std.encoding
 
-import std.hash
-
 /// Computes modular exponentiation `(base ^ exp) mod modulus`.
 pub fun BigUintModPow(base: BigUint, exp: BigUint, modulus: BigUint) -> BigUint {
-	if modulus.IsZero() { return BigUint.Zero() }
+	if modulus.IsZero() {
+		return BigUint.Zero()
+	}
 	if modulus.limbs.Len() == 1 && modulus.limbs[0] == 1 as U32 {
 		return BigUint.Zero()
 	}
@@ -14,7 +14,7 @@ pub fun BigUintModPow(base: BigUint, exp: BigUint, modulus: BigUint) -> BigUint 
 	var bit: I64 = 0
 	for bit < eBits {
 		let word = exp.limbs[bit / 32]
-		let isSet = word >> (bit % 32) as U32 & 1 as U32 != 0 as U32
+		let isSet = ((word >> ((bit % 32) as U32)) & (1 as U32)) != 0 as U32
 		if isSet {
 			result = BigUintMod(BigUintMul(result, b), modulus)
 		}
@@ -67,7 +67,7 @@ fun ReadDerTlv(buf: List[U8], pos: I64, limit: I64) -> DerTlv ! MysqlError {
 		}
 		var i: I64 = 0
 		for i < numBytes {
-			length = length << 8 | buf[p + i] as I64
+			length = (length << 8) | (buf[p + i] as I64)
 			i += 1
 		}
 		p += numBytes
@@ -113,12 +113,18 @@ fun ParsePkcs1RsaPublicKeyDer(der: List[U8], start: I64, end: I64) -> RsaPublicK
 }
 
 fun FindSubstr(haystack: String, needle: String, from: I64) -> I64 {
-	if needle.Len() == 0 { return from }
-	if needle.Len() > haystack.Len() { return -1 }
+	if needle.Len() == 0 {
+		return from
+	}
+	if needle.Len() > haystack.Len() {
+		return -1
+	}
 	var i = if from < 0 { 0 } else { from }
 	let limit = haystack.Len() - needle.Len()
 	for i <= limit {
-		if haystack.Slice(i, i + needle.Len()) == needle { return i }
+		if haystack.Slice(i, i + needle.Len()) == needle {
+			return i
+		}
 		i += 1
 	}
 	-1
@@ -154,7 +160,9 @@ pub fun ParseRsaPublicKeyPem(pem: String) -> RsaPublicKey ! MysqlError {
 		.Err(e) => return .Err(MysqlError.New(.Crypto, "mysql: rsa: invalid PEM base64: " + e.ToString()))
 	}
 
-	if isPkcs1 { return ParsePkcs1RsaPublicKeyDer(der, 0, der.Len()) }
+	if isPkcs1 {
+		return ParsePkcs1RsaPublicKeyDer(der, 0, der.Len())
+	}
 
 	// X.509 SubjectPublicKeyInfo: SEQUENCE { AlgorithmIdentifier SEQUENCE, subjectPublicKey BIT STRING }
 	let outer = try ReadDerTlv(der, 0, der.Len())
@@ -190,10 +198,10 @@ pub fun Mgf1Sha1(seed: List[U8], maskLen: I64) -> List[U8] {
 			blockInput.Push(seed[i])
 			i += 1
 		}
-		blockInput.Push((counter >> 24 as U32 & 0xFF as U32) as U8)
-		blockInput.Push((counter >> 16 as U32 & 0xFF as U32) as U8)
-		blockInput.Push((counter >> 8 as U32 & 0xFF as U32) as U8)
-		blockInput.Push((counter & 0xFF as U32) as U8)
+		blockInput.Push(((counter >> (24 as U32)) & (0xFF as U32)) as U8)
+		blockInput.Push(((counter >> (16 as U32)) & (0xFF as U32)) as U8)
+		blockInput.Push(((counter >> (8 as U32)) & (0xFF as U32)) as U8)
+		blockInput.Push((counter & (0xFF as U32)) as U8)
 		let digest = Sha1Bytes(blockInput)
 		var j: I64 = 0
 		for j < digest.Len() && out.Len() < maskLen {
@@ -264,7 +272,12 @@ pub fun RsaOaepSha1EncryptWithSeed(pubKey: RsaPublicKey, message: List[U8], seed
 
 /// Encrypts `XOR(password || 0x00, nonce)` with the MySQL server's PEM RSA public key using
 /// RSAES-OAEP-SHA1 and the caller-provided 20-byte random `seed`.
-pub fun EncryptCachingSha2PasswordWithSeed(pubKeyPem: String, password: String, nonce: List[U8], seed: List[U8]) -> List[U8] ! MysqlError {
+pub fun EncryptCachingSha2PasswordWithSeed(
+	pubKeyPem: String,
+	password: String,
+	nonce: List[U8],
+	seed: List[U8],
+) -> List[U8] ! MysqlError {
 	let pubKey = try ParseRsaPublicKeyPem(pubKeyPem)
 	let xored = XorPasswordWithNonce(password, nonce)
 	RsaOaepSha1EncryptWithSeed(pubKey, xored, seed)

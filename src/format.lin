@@ -4,7 +4,9 @@ pub fun ReadLenEncInt(buf: List[U8], pos: I64) -> struct(U64, I64) ! MysqlError 
 		return .Err(MysqlError.New(.Protocol, "mysql: wire: unexpected EOF reading lenenc_int"))
 	}
 	let first = buf[pos]
-	if first < 0xFB as U8 { return .Ok(.(first as U64, pos + 1)) }
+	if first < 0xFB as U8 {
+		return .Ok(.(first as U64, pos + 1))
+	}
 	if first == 0xFC as U8 {
 		let v = try ReadU16Le(buf, pos + 1)
 		return .Ok(.(v as U64, pos + 3))
@@ -66,7 +68,9 @@ pub fun ReadNulString(buf: List[U8], pos: I64) -> struct(String, I64) ! MysqlErr
 	var i = pos
 	for i < buf.Len() {
 		let b = buf[i]
-		if b == 0 as U8 { return .Ok(.(sb.Build(), i + 1)) }
+		if b == 0 as U8 {
+			return .Ok(.(sb.Build(), i + 1))
+		}
 		sb.AppendByte(b)
 		i += 1
 	}
@@ -93,7 +97,11 @@ pub struct PacketFrame {
 /// Encodes `payload` into one or more framed MySQL packets splitting at `maxChunk` bytes
 /// (appending a trailing zero-length packet when `payload.Len()` is an exact non-zero multiple of `maxChunk`).
 pub fun EncodePacketWithMaxChunk(payload: List[U8], startSeqId: U8, maxChunk: I64) -> List[U8] {
-	let chunkLimit = if maxChunk <= 0 || maxChunk > MAX_PACKET_LEN { MAX_PACKET_LEN } else { maxChunk }
+	let chunkLimit = if maxChunk <= 0 || maxChunk > MAX_PACKET_LEN {
+		MAX_PACKET_LEN
+	} else {
+		maxChunk
+	}
 	let total = payload.Len()
 	if total == 0 {
 		let emptyOut: List[U8] = List[U8].WithCapacity(4)
@@ -147,8 +155,16 @@ pub fun DecodeSinglePacket(buf: List[U8], pos: I64) -> struct(PacketFrame, I64) 
 
 /// Reassembles a logical MySQL packet payload (possibly split across multiple `maxChunk`-byte frames),
 /// returning `(payload, lastSeqId, nextPos)`.
-pub fun DecodePacketPayloadWithMaxChunk(buf: List[U8], pos: I64, maxChunk: I64) -> struct(List[U8], U8, I64) ! MysqlError {
-	let chunkLimit = if maxChunk <= 0 || maxChunk > MAX_PACKET_LEN { MAX_PACKET_LEN } else { maxChunk }
+pub fun DecodePacketPayloadWithMaxChunk(
+	buf: List[U8],
+	pos: I64,
+	maxChunk: I64,
+) -> struct(List[U8], U8, I64) ! MysqlError {
+	let chunkLimit = if maxChunk <= 0 || maxChunk > MAX_PACKET_LEN {
+		MAX_PACKET_LEN
+	} else {
+		maxChunk
+	}
 	let full: List[U8] = []
 	var curPos = pos
 	var lastSeq: U8 = 0 as U8
@@ -158,7 +174,9 @@ pub fun DecodePacketPayloadWithMaxChunk(buf: List[U8], pos: I64, maxChunk: I64) 
 		curPos = res.1
 		lastSeq = frame.sequenceId
 		full.AppendAll(frame.payload)
-		if frame.payload.Len() < chunkLimit { break }
+		if frame.payload.Len() < chunkLimit {
+			break
+		}
 	}
 	.Ok(.(full, lastSeq, curPos))
 }
@@ -238,20 +256,20 @@ pub fun ParseInitialHandshakeV10(payload: List[U8]) -> InitialHandshakeV10 ! Mys
 		pos += 2
 		let capHigh = try ReadU16Le(payload, pos)
 		pos += 2
-		caps = capLow as U32 | capHigh as U32 << 16 as U32
+		caps = (capLow as U32) | ((capHigh as U32) << (16 as U32))
 
 		let authDataLen = payload[pos] as I64
 		pos += 1
 		pos += 10 // reserved 10 zero bytes
 
-		if caps & CLIENT_SECURE_CONNECTION != 0 as U32 {
+		if (caps & CLIENT_SECURE_CONNECTION) != 0 as U32 {
 			var part2Len: I64 = 0
 			if authDataLen > 0 {
 				part2Len = authDataLen - 8
 				if part2Len < 13 {
 					part2Len = 13
 				}
-			} else if caps & CLIENT_PLUGIN_AUTH == 0 as U32 {
+			} else if (caps & CLIENT_PLUGIN_AUTH) == 0 as U32 {
 				part2Len = 13
 			}
 			if pos + part2Len > payload.Len() {
@@ -272,7 +290,7 @@ pub fun ParseInitialHandshakeV10(payload: List[U8]) -> InitialHandshakeV10 ! Mys
 			}
 		}
 
-		if caps & CLIENT_PLUGIN_AUTH != 0 as U32 && pos < payload.Len() {
+		if (caps & CLIENT_PLUGIN_AUTH) != 0 as U32 && pos < payload.Len() {
 			match ReadNulString(payload, pos) {
 				.Ok(res) => {
 					authPluginName = res.0
@@ -319,9 +337,9 @@ pub fun EncodeHandshakeResponse41(resp: HandshakeResponse41) -> List[U8] {
 		i += 1
 	}
 	WriteNulString(out, resp.username)
-	if resp.capabilityFlags & CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA != 0 as U32 {
+	if (resp.capabilityFlags & CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA) != 0 as U32 {
 		WriteLenEncBytes(out, resp.authResponse)
-	} else if resp.capabilityFlags & CLIENT_SECURE_CONNECTION != 0 as U32 {
+	} else if (resp.capabilityFlags & CLIENT_SECURE_CONNECTION) != 0 as U32 {
 		out.Push(resp.authResponse.Len() as U8)
 		i = 0
 		for i < resp.authResponse.Len() {
@@ -336,10 +354,10 @@ pub fun EncodeHandshakeResponse41(resp: HandshakeResponse41) -> List[U8] {
 		}
 		out.Push(0 as U8)
 	}
-	if resp.capabilityFlags & CLIENT_CONNECT_WITH_DB != 0 as U32 {
+	if (resp.capabilityFlags & CLIENT_CONNECT_WITH_DB) != 0 as U32 {
 		WriteNulString(out, resp.database)
 	}
-	if resp.capabilityFlags & CLIENT_PLUGIN_AUTH != 0 as U32 {
+	if (resp.capabilityFlags & CLIENT_PLUGIN_AUTH) != 0 as U32 {
 		WriteNulString(out, resp.authPluginName)
 	}
 	out
@@ -395,7 +413,7 @@ pub struct OkPacket {
 
 /// Parses an `OK_Packet` payload.
 pub fun ParseOkPacket(payload: List[U8], protocol41: Bool) -> OkPacket ! MysqlError {
-	if payload.Len() < 3 || payload[0] != 0x00 as U8 && payload[0] != 0xFE as U8 {
+	if payload.Len() < 3 || (payload[0] != 0x00 as U8 && payload[0] != 0xFE as U8) {
 		return .Err(MysqlError.New(.Protocol, "mysql: ok: invalid OK packet header"))
 	}
 	let affRes = try ReadLenEncInt(payload, 1)
@@ -412,7 +430,11 @@ pub fun ParseOkPacket(payload: List[U8], protocol41: Bool) -> OkPacket ! MysqlEr
 		warnings = try ReadU16Le(payload, pos)
 		pos += 2
 	}
-	let info = if pos < payload.Len() { BytesToString(SliceBytes(payload, pos, payload.Len())) } else { "" }
+	let info = if pos < payload.Len() {
+		BytesToString(SliceBytes(payload, pos, payload.Len()))
+	} else {
+		""
+	}
 	.Ok(OkPacket{
 		affectedRows: affectedRows
 		lastInsertId: lastInsertId
@@ -441,7 +463,11 @@ pub fun ParseErrPacket(payload: List[U8], protocol41: Bool) -> ErrPacket ! Mysql
 		sqlState = BytesToString(SliceBytes(payload, pos + 1, pos + 6))
 		pos += 6
 	}
-	let msg = if pos < payload.Len() { BytesToString(SliceBytes(payload, pos, payload.Len())) } else { "" }
+	let msg = if pos < payload.Len() {
+		BytesToString(SliceBytes(payload, pos, payload.Len()))
+	} else {
+		""
+	}
 	.Ok(ErrPacket{ errorCode: code; sqlState: sqlState; message: msg })
 }
 

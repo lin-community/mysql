@@ -101,7 +101,11 @@ pub fun ParseDsn(dsn: String) -> MysqlConfig ! MysqlError {
 			if pair.Len() > 0 {
 				let eq = IndexOfByte(pair, b'=', 0)
 				let k = AsciiLower(if eq >= 0 { pair.Slice(0, eq) } else { pair })
-				let rawV = if eq >= 0 { pair.Slice(eq + 1, pair.Len()) } else { "" }
+				let rawV = if eq >= 0 {
+					pair.Slice(eq + 1, pair.Len())
+				} else {
+					""
+				}
 				let v = try UrlDecodeString(rawV)
 				if k == "charset" || k == "collation" {
 					match ParseCharsetOption(v) {
@@ -131,7 +135,9 @@ pub fun ParseDsn(dsn: String) -> MysqlConfig ! MysqlError {
 					}
 				}
 			}
-			if amp == query.Len() { break }
+			if amp == query.Len() {
+				break
+			}
 			start = amp + 1
 		}
 	}

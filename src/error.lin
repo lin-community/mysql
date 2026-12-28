@@ -135,12 +135,15 @@ def MysqlError {
 
 def MysqlError: Eq, ToString {
 	pub fun Eq(self, other: MysqlError) -> Bool {
-		self.kind == other.kind && self.code == other.code && self.sqlState == other.sqlState && self.message == other.message
+		self.kind == other.kind && self.code == other.code && self.sqlState == other.sqlState &&
+			self.message == other.message
 	}
 
 	/// Formats this error as a human-readable message.
 	pub fun ToString(self) -> String {
-		if self.code == 0 as U16 { return self.kind.ToString() + ": " + self.message }
+		if self.code == 0 as U16 {
+			return self.kind.ToString() + ": " + self.message
+		}
 		if self.sqlState.Len() > 0 {
 			return "ERROR " + FormatU64(self.code as U64) + " (" + self.sqlState + "): " + self.message
 		}

@@ -29,14 +29,22 @@ def MysqlPool {
 
 	pub fun New(cfg: MysqlConfig, maxIdle: I64) -> MysqlPool {
 		let idleCap = if maxIdle < 0 { 0 } else { maxIdle }
-		let openCap = if idleCap > 0 { idleCap } else { DEFAULT_POOL_MAX_OPEN }
+		let openCap = if idleCap > 0 {
+			idleCap
+		} else {
+			DEFAULT_POOL_MAX_OPEN
+		}
 		MysqlPool.NewWithLimits(cfg, openCap, idleCap)
 	}
 
 	/// Creates a new `MysqlPool` with explicit `maxOpen` and `maxIdle` limits.
 
 	pub fun NewWithLimits(cfg: MysqlConfig, maxOpen: I64, maxIdle: I64) -> MysqlPool {
-		let openCap = if maxOpen <= 0 { DEFAULT_POOL_MAX_OPEN } else { maxOpen }
+		let openCap = if maxOpen <= 0 {
+			DEFAULT_POOL_MAX_OPEN
+		} else {
+			maxOpen
+		}
 		let idleCap = if maxIdle < 0 {
 			0
 		} else if maxIdle > openCap {
@@ -77,9 +85,9 @@ def MysqlPool {
 
 	pub fun IdleCount(self) -> I64 {
 		let out = box (0 as I64)
-		self.state.With((st) => {
+		self.state.With { st =>
 			*out = (*st).idle.Len()
-		})
+		}
 		*out
 	}
 
@@ -87,9 +95,9 @@ def MysqlPool {
 
 	pub fun ActiveCount(self) -> I64 {
 		let out = box (0 as I64)
-		self.state.With((st) => {
+		self.state.With { st =>
 			*out = (*st).activeIds.Len()
-		})
+		}
 		*out
 	}
 
@@ -97,9 +105,9 @@ def MysqlPool {
 
 	pub fun MaxOpen(self) -> I64 {
 		let out = box (0 as I64)
-		self.state.With((st) => {
+		self.state.With { st =>
 			*out = (*st).maxOpen
-		})
+		}
 		*out
 	}
 
@@ -107,9 +115,9 @@ def MysqlPool {
 
 	pub fun IsClosed(self) -> Bool {
 		let out = box false
-		self.state.With((st) => {
+		self.state.With { st =>
 			*out = (*st).closed
-		})
+		}
 		*out
 	}
 
@@ -122,7 +130,7 @@ def MysqlPool {
 			let reservedId = box (0 as I64)
 			let errMsg = box ""
 			let errKind = box MysqlErrorKind.Closed
-			self.state.With((st) => {
+			self.state.With { st =>
 				if (*st).closed {
 					*errKind = .Closed
 					*errMsg = "mysql: pool is closed"
@@ -152,9 +160,11 @@ def MysqlPool {
 				(*st).nextConnId += 1
 				(*st).activeIds.Add(cid)
 				*reservedId = cid
-			})
+			}
 
-			if *errMsg != "" { return .Err(MysqlError.New(*errKind, *errMsg)) }
+			if *errMsg != "" {
+				return .Err(MysqlError.New(*errKind, *errMsg))
+			}
 			match *candidate {
 				.Some(c) => {
 					var conn = c
@@ -164,9 +174,9 @@ def MysqlPool {
 							let cid = conn.poolId
 							conn.poolId = 0
 							conn.Close()
-							self.state.With((st) => {
+							self.state.With { st =>
 								_ = (*st).activeIds.Delete(cid)
-							})
+							}
 							continue
 						}
 					}
@@ -178,19 +188,19 @@ def MysqlPool {
 			var conn = match MysqlConn.Connect(self.config) {
 				.Ok(c) => c
 				.Err(e) => {
-					self.state.With((st) => {
+					self.state.With { st =>
 						_ = (*st).activeIds.Delete(cid)
-					})
+					}
 					return .Err(e)
 				}
 			}
 			let closedDuringConnect = box false
-			self.state.With((st) => {
+			self.state.With { st =>
 				if (*st).closed {
 					_ = (*st).activeIds.Delete(cid)
 					*closedDuringConnect = true
 				}
-			})
+			}
 			if *closedDuringConnect {
 				conn.Close()
 				return .Err(MysqlError.New(.Closed, "mysql: pool is closed"))
@@ -212,12 +222,14 @@ def MysqlPool {
 		}
 		let owned = box false
 		let poolClosed = box false
-		self.state.With((st) => {
-			if !(*st).activeIds.Has(cid) { return }
+		self.state.With { st =>
+			if !(*st).activeIds.Has(cid) {
+				return
+			}
 			_ = (*st).activeIds.Delete(cid)
 			*owned = true
 			*poolClosed = (*st).closed
-		})
+		}
 		if !(*owned) {
 			// Duplicate release of an already-returned connection: ignore without closing.
 			return
@@ -241,12 +253,12 @@ def MysqlPool {
 		}
 		let cached = box false
 		let toCache = conn
-		self.state.With((st) => {
+		self.state.With { st =>
 			if !(*st).closed && (*st).idle.Len() < (*st).maxIdle {
 				(*st).idle.Push(toCache)
 				*cached = true
 			}
-		})
+		}
 		if !(*cached) {
 			conn.poolId = 0
 			conn.Close()
@@ -256,9 +268,9 @@ def MysqlPool {
 	fun discard(var self, var conn: MysqlConn) {
 		let cid = conn.poolId
 		if cid > 0 {
-			self.state.With((st) => {
+			self.state.With { st =>
 				_ = (*st).activeIds.Delete(cid)
-			})
+			}
 		}
 		conn.poolId = 0
 		conn.Close()
@@ -334,14 +346,14 @@ def MysqlPool {
 
 	pub fun Close(var self) {
 		let toClose: List[MysqlConn] = []
-		self.state.With((st) => {
+		self.state.With { st =>
 			(*st).closed = true
 			for (*st).idle.Len() > 0 {
 				if let .Some(idleConn) = (*st).idle.Pop() {
 					toClose.Push(idleConn)
 				}
 			}
-		})
+		}
 		var i: I64 = 0
 		for i < toClose.Len() {
 			var c = toClose[i]

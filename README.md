@@ -4,7 +4,7 @@ Pure-Lin MySQL wire protocol client (v10 / 4.1+ / 8.0 / 8.4) with a unified `Pla
 
 ## Features
 
-- **100% `[pure]` with pure-Lin TLS 1.3**: No C bindings, no `std.ffi`, no `@Extern`/`@Link`. Only pure-Lin dependency is `lin-community/tls`. Target-independent wire codec and cryptography (`src/protocol.lin`, `src/auth.lin`) with networked client and pool guarded by `@file:When(BuildTarget.HAS_NET)`.
+- **100% `[pure]` with pure-Lin TLS 1.3 & `lin-community/db` Adapter**: No C bindings, no `std.ffi`, no `@Extern`/`@Link`. Only pure-Lin dependencies are `lin-community/db` and `lin-community/tls`. Target-independent wire codec, cryptography, and `db` value conversions (`src/protocol.lin`, `src/auth.lin`, `src/db_adapter.lin`) with networked client and pool guarded by `@file:When(BuildTarget.HAS_NET)`.
 - **Unified `Plain | Tls` transport (`CLIENT_SSL`)**: `MysqlConfig.tlsEnabled = true` negotiates MySQL `CLIENT_SSL` (SSLRequest + TLS 1.3 handshake) over `std.net` v2 zero-copy sockets and IPv4/IPv6. Server certificates and hostnames are verified by default; optional `rootCaPem` enables private CAs and `serverName` overrides SNI/hostname verification. TLS failures never downgrade to plaintext.
 - **Stock MySQL 8.0 / 8.4 Authentication**:
   - `caching_sha2_password`: SHA-256 fast-auth (`0x03`) **and** full-auth (`0x04`). Over TLS 1.3 the NUL-terminated password is sent on the encrypted channel; over plaintext TCP the client requests the server RSA public key (`0x02`) only when `allowPublicKeyRetrieval=true` (default `false`) and uses a pure-Lin ASN.1 DER SPKI/PKCS#1 PEM parser + arbitrary-precision `BigUint` modular exponentiation + RFC 8017 RSAES-OAEP-SHA1 encryption. Connects directly to stock MySQL 8.4.
@@ -25,7 +25,7 @@ Pure-Lin MySQL wire protocol client (v10 / 4.1+ / 8.0 / 8.4) with a unified `Pla
 
 ```toml
 [dependencies]
-"lin-community/mysql" = "0.2.0"
+"lin-community/mysql" = "0.3.0"
 ```
 
 ```bash
@@ -100,6 +100,17 @@ pub fun ConnectOverTls(caPem: String) -> I64 {
 	_ = conn.Ping()
 	conn.Close()
 	0
+}
+```
+
+### Unified `lin-community/db` Handle (`OpenDatabase` / `WrapPool`)
+
+```lin
+import db
+import mysql
+
+pub fun OpenUnified() -> db.Database ! db.DbError {
+	mysql.OpenDatabase("mysql://root:secret@127.0.0.1:3306/appdb", 8, 4)
 }
 ```
 

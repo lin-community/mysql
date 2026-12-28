@@ -1,0 +1,214 @@
+//! Networked `MysqlPool` adapter implementing `db.DbConn`, `WrapPool`, and `OpenDatabase`.
+
+@file:When(BuildTarget.HAS_NET)
+
+import db
+
+/// Creates an unlocked capacity-1 `Channel[Bool]` binary semaphore for per-connection locking.
+fun NewDbConnLock() -> Channel[Bool] {
+	let ch = Channel[Bool].New(1)
+	_ = ch <- true
+	ch
+}
+
+fun AcquireDbConnLock(ch: Channel[Bool]) {
+	_ = <-ch
+}
+
+fun ReleaseDbConnLock(ch: Channel[Bool]) {
+	_ = ch <- true
+}
+
+struct MysqlConnState {
+	conn: ?MysqlConn
+	closed: Bool
+}
+
+/// Pooled MySQL connection wrapper implementing `db.DbConn`.
+pub struct MysqlPoolConn {
+	pool: ^MysqlPool
+	state: ^MysqlConnState
+	lock: Channel[Bool]
+	limits: db.DbLimits
+}
+
+def MysqlPoolConn: db.DbConn {
+	pub fun QueryParams(self, sql: String, params: List[db.DbValue]) -> db.QueryResult ! db.DbError {
+		try db.CheckSqlAndParams(sql, params.Len(), self.limits)
+		let lock = self.lock
+		AcquireDbConnLock(lock)
+		defer {
+			ReleaseDbConnLock(lock)
+		}
+		let st = self.state
+		if (*st).closed {
+			return .Err(db.DbError.ConnClosed("mysql: db connection is closed"))
+		}
+		var conn = match (*st).conn {
+			.Some(c) => c
+			.None => return .Err(db.DbError.ConnClosed("mysql: db connection is closed"))
+		}
+		let mParams = ConvertMysqlParams(params)
+		let res = conn.QueryParams(sql, mParams)
+		(*st).conn = .Some(conn)
+		match res {
+			.Ok(qr) => ConvertMysqlResult(qr, self.limits)
+			.Err(e) => .Err(MapMysqlError(e))
+		}
+	}
+
+	pub fun ExecParams(self, sql: String, params: List[db.DbValue]) -> db.ExecResult ! db.DbError {
+		try db.CheckSqlAndParams(sql, params.Len(), self.limits)
+		let lock = self.lock
+		AcquireDbConnLock(lock)
+		defer {
+			ReleaseDbConnLock(lock)
+		}
+		let st = self.state
+		if (*st).closed {
+			return .Err(db.DbError.ConnClosed("mysql: db connection is closed"))
+		}
+		var conn = match (*st).conn {
+			.Some(c) => c
+			.None => return .Err(db.DbError.ConnClosed("mysql: db connection is closed"))
+		}
+		let mParams = ConvertMysqlParams(params)
+		let res = conn.ExecParams(sql, mParams)
+		(*st).conn = .Some(conn)
+		match res {
+			.Ok(er) => .Ok(ConvertMysqlExecResult(er))
+			.Err(e) => .Err(MapMysqlError(e))
+		}
+	}
+
+	pub fun Begin(self) -> Unit ! db.DbError {
+		let lock = self.lock
+		AcquireDbConnLock(lock)
+		defer {
+			ReleaseDbConnLock(lock)
+		}
+		let st = self.state
+		if (*st).closed {
+			return .Err(db.DbError.ConnClosed("mysql: db connection is closed"))
+		}
+		var conn = match (*st).conn {
+			.Some(c) => c
+			.None => return .Err(db.DbError.ConnClosed("mysql: db connection is closed"))
+		}
+		let res = conn.Begin()
+		(*st).conn = .Some(conn)
+		match res {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(MapMysqlError(e))
+		}
+	}
+
+	pub fun Commit(self) -> Unit ! db.DbError {
+		let lock = self.lock
+		AcquireDbConnLock(lock)
+		defer {
+			ReleaseDbConnLock(lock)
+		}
+		let st = self.state
+		if (*st).closed {
+			return .Err(db.DbError.ConnClosed("mysql: db connection is closed"))
+		}
+		var conn = match (*st).conn {
+			.Some(c) => c
+			.None => return .Err(db.DbError.ConnClosed("mysql: db connection is closed"))
+		}
+		let res = conn.Commit()
+		(*st).conn = .Some(conn)
+		match res {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(MapMysqlError(e))
+		}
+	}
+
+	pub fun Rollback(self) -> Unit ! db.DbError {
+		let lock = self.lock
+		AcquireDbConnLock(lock)
+		defer {
+			ReleaseDbConnLock(lock)
+		}
+		let st = self.state
+		if (*st).closed {
+			return .Err(db.DbError.ConnClosed("mysql: db connection is closed"))
+		}
+		var conn = match (*st).conn {
+			.Some(c) => c
+			.None => return .Err(db.DbError.ConnClosed("mysql: db connection is closed"))
+		}
+		let res = conn.Rollback()
+		(*st).conn = .Some(conn)
+		match res {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(MapMysqlError(e))
+		}
+	}
+
+	pub fun Close(self) {
+		let lock = self.lock
+		AcquireDbConnLock(lock)
+		let st = self.state
+		if (*st).closed {
+			ReleaseDbConnLock(lock)
+			return
+		}
+		(*st).closed = true
+		let maybeConn = (*st).conn
+		(*st).conn = .None
+		ReleaseDbConnLock(lock)
+		match maybeConn {
+			.Some(c) => {
+				var conn = c
+				var pool = *self.pool
+				pool.Release(var conn)
+			}
+			.None => {}
+		}
+	}
+}
+
+/// Wraps an existing `MysqlPool` into a unified `db.Database` handle with explicit `limits`.
+pub fun WrapPool(pool: MysqlPool, limits: db.DbLimits) -> db.Database {
+	let boxedPool = box pool
+	let acquireFn: () -> dyn db.DbConn ! db.DbError = () => {
+		var p = *boxedPool
+		let conn = match p.Acquire() {
+			.Ok(c) => c
+			.Err(e) => return .Err(MapMysqlError(e))
+		}
+		let st = box MysqlConnState{ conn: .Some(conn); closed: false }
+		.Ok(MysqlPoolConn{
+			pool: boxedPool
+			state: st
+			lock: NewDbConnLock()
+			limits: limits
+		})
+	}
+	db.Database.FromDriver(.Mysql, "mysql", acquireFn, limits)
+}
+
+/// Opens a MySQL-backed `db.Database` using `MysqlPool.FromDsnWithLimits` and explicit `limits`.
+pub fun OpenDatabaseWithLimits(
+	dsn: String,
+	maxOpen: I64,
+	maxIdle: I64,
+	limits: db.DbLimits,
+) -> db.Database ! db.DbError {
+	if maxOpen < 0 || maxIdle < 0 {
+		return .Err(db.DbError.InvalidConfig("mysql: maxOpen and maxIdle must be non-negative"))
+	}
+	try limits.Validate()
+	let pool = match MysqlPool.FromDsnWithLimits(dsn, maxOpen, maxIdle) {
+		.Ok(p) => p
+		.Err(e) => return .Err(db.DbError.InvalidConfig(e.ToString()))
+	}
+	.Ok(WrapPool(pool, limits))
+}
+
+/// Opens a MySQL-backed `db.Database` using `MysqlPool.FromDsnWithLimits` and default `db.DbLimits`.
+pub fun OpenDatabase(dsn: String, maxOpen: I64, maxIdle: I64) -> db.Database ! db.DbError {
+	OpenDatabaseWithLimits(dsn, maxOpen, maxIdle, db.DbLimits.Default())
+}

@@ -37,11 +37,11 @@ struct MockStmtCacheStats {
 
 fun SnapshotStmtCacheStats(stats: Mutex[MockStmtCacheStats]) -> MockStmtCacheStats {
 	let out = box MockStmtCacheStats{ prepares: 0; closes: 0; closedIds: List[U32].WithCapacity(4) }
-	stats.With((st) => {
+	stats.With { st =>
 		let ids: List[U32] = List[U32].WithCapacity((*st).closedIds.Len())
 		ids.AppendAll((*st).closedIds)
 		*out = MockStmtCacheStats{ prepares: (*st).prepares; closes: (*st).closes; closedIds: ids }
-	})
+	}
 	*out
 }
 
@@ -128,7 +128,10 @@ fun TestPacketFramingSingleAndMultiPacket(t: ^testing.Test) {
 
 @Test
 fun TestLenEncIntAndString(t: ^testing.Test) {
-	let vals: List[U64] = [0 as U64, 1 as U64, 250 as U64, 251 as U64, 65535 as U64, 65536 as U64, 16777215 as U64, 16777216 as U64, 0x123456789ABCDEF0 as U64]
+	let vals: List[U64] = [
+		0 as U64, 1 as U64, 250 as U64, 251 as U64, 65535 as U64, 65536 as U64, 16777215 as U64,
+		16777216 as U64, 0x123456789ABCDEF0 as U64,
+	]
 	let expectedLens: List[I64] = [1, 1, 1, 3, 3, 4, 4, 9, 9]
 
 	var i: I64 = 0
@@ -179,7 +182,10 @@ fun TestSha1AndMysqlAuthScrambles(t: ^testing.Test) {
 	// FIPS 180-4 SHA-1 vectors
 	t.Equal(Sha1Hex(""), "da39a3ee5e6b4b0d3255bfef95601890afd80709")
 	t.Equal(Sha1Hex("abc"), "a9993e364706816aba3e25717850c26c9cd0d89d")
-	t.Equal(Sha1Hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"), "84983e441c3bd26ebaae4aa1f95129e5e54670f1")
+	t.Equal(
+		Sha1Hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+		"84983e441c3bd26ebaae4aa1f95129e5e54670f1",
+	)
 
 	let nonce = MakeByteRange(1, 20)
 
@@ -200,10 +206,10 @@ fun TestSha1AndMysqlAuthScrambles(t: ^testing.Test) {
 	let shortNonce: List[U8] = [0xAA as U8, 0x55 as U8]
 	let xored = XorPasswordWithNonce("ABC", shortNonce)
 	t.Equal(xored.Len(), 4)
-	t.Equal(xored[0], b'A' ^ 0xAA as U8)
-	t.Equal(xored[1], b'B' ^ 0x55 as U8)
-	t.Equal(xored[2], b'C' ^ 0xAA as U8)
-	t.Equal(xored[3], 0 as U8 ^ 0x55 as U8)
+	t.Equal(xored[0], b'A' ^ (0xAA as U8))
+	t.Equal(xored[1], b'B' ^ (0x55 as U8))
+	t.Equal(xored[2], b'C' ^ (0xAA as U8))
+	t.Equal(xored[3], (0 as U8) ^ (0x55 as U8))
 }
 
 @Test
@@ -226,7 +232,11 @@ fun TestBigUintAndRsaOaepPemVector(t: ^testing.Test) {
 	t.Equal(HexEncodeBytes(decSmall.ToBeBytes(1)), "41") // 65 = 0x41
 
 	// OpenSSL-verified 1024-bit SPKI PEM + RFC 8017 RSA-OAEP-SHA1 vector
-	let pubPem = "-----BEGIN PUBLIC KEY-----\n" + "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDBPlhFVlEwwe4HmWEp3myKoaoy\n" + "tPUnNgzy8OQ6YM4BAT9Q3azTLJ0b1OSMOAosJoED4FmvVIo/oFd+tvZoJgRW7V5k\n" + "HaIOircf/5McCq9kDo/VGPYlvq9cGCLqAwJWL+y6cGHMAT8zIhayuZglFeA+fgPU\n" + "3MgR+lGWf0Ug3yAg9QIDAQAB\n" + "-----END PUBLIC KEY-----\n"
+	let pubPem = "-----BEGIN PUBLIC KEY-----\n" +
+		"MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDBPlhFVlEwwe4HmWEp3myKoaoy\n" +
+		"tPUnNgzy8OQ6YM4BAT9Q3azTLJ0b1OSMOAosJoED4FmvVIo/oFd+tvZoJgRW7V5k\n" +
+		"HaIOircf/5McCq9kDo/VGPYlvq9cGCLqAwJWL+y6cGHMAT8zIhayuZglFeA+fgPU\n" +
+		"3MgR+lGWf0Ug3yAg9QIDAQAB\n" + "-----END PUBLIC KEY-----\n"
 
 	match ParseRsaPublicKeyPem(pubPem) {
 		.Ok(pk) => {
@@ -240,7 +250,10 @@ fun TestBigUintAndRsaOaepPemVector(t: ^testing.Test) {
 
 	let nonce = MakeByteRange(1, 20)
 	let seed = MakeByteRange(0x10, 20)
-	let expectedCt = "9b85a6561881ae1eb06105ace669e9db75222cf9633b05ce98fb57b40cb78b2a" + "60c72772fa8fc7e8d30325b8505988fc534c3b1a43fc93b35eb5455b387d464f" + "6a3d4de312fedd45255e017e90bae543b25ca3f9f7abd90a1c25801c8bb8e5bf" + "6d19afcc23885dc6a7f229458c98c3b33fec4db77c468bef100d92f24ee9048d"
+	let expectedCt = "9b85a6561881ae1eb06105ace669e9db75222cf9633b05ce98fb57b40cb78b2a" +
+		"60c72772fa8fc7e8d30325b8505988fc534c3b1a43fc93b35eb5455b387d464f" +
+		"6a3d4de312fedd45255e017e90bae543b25ca3f9f7abd90a1c25801c8bb8e5bf" +
+		"6d19afcc23885dc6a7f229458c98c3b33fec4db77c468bef100d92f24ee9048d"
 
 	match EncryptCachingSha2PasswordWithSeed(pubPem, "MySQL8.4!Pass", nonce, seed) {
 		.Ok(ct) => {
@@ -270,11 +283,12 @@ fun TestProtocolPacketsOkErrEofHandshakeColDef(t: ^testing.Test) {
 		i += 1
 	}
 	hsRaw.Push(0 as U8)
-	let caps = CLIENT_LONG_PASSWORD | CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH | CLIENT_CONNECT_WITH_DB | CLIENT_DEPRECATE_EOF | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA
-	WriteU16Le(hsRaw, (caps & 0xFFFF as U32) as U16)
+	let caps = CLIENT_LONG_PASSWORD | CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH |
+		CLIENT_CONNECT_WITH_DB | CLIENT_DEPRECATE_EOF | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA
+	WriteU16Le(hsRaw, (caps & (0xFFFF as U32)) as U16)
 	hsRaw.Push(45 as U8) // charset
 	WriteU16Le(hsRaw, SERVER_STATUS_AUTOCOMMIT)
-	WriteU16Le(hsRaw, (caps >> 16 as U32 & 0xFFFF as U32) as U16)
+	WriteU16Le(hsRaw, ((caps >> (16 as U32)) & (0xFFFF as U32)) as U16)
 	hsRaw.Push(21 as U8) // auth_plugin_data_len
 	i = 0
 	for i < 10 {
@@ -597,7 +611,9 @@ fun TestTextAndBinaryRowDecodingAndTypedGetters(t: ^testing.Test) {
 	}
 
 	// 3. EncodeComStmtExecute parameter encoding check
-	let params: List[MysqlValue] = [MysqlValue.Int(100), MysqlValue.Null, MysqlValue.Text("hi"), MysqlValue.Bool(true)]
+	let params: List[MysqlValue] = [
+		MysqlValue.Int(100), MysqlValue.Null, MysqlValue.Text("hi"), MysqlValue.Bool(true),
+	]
 	let execPkt = EncodeComStmtExecute(9 as U32, params)
 	t.Equal(execPkt[0], COM_STMT_EXECUTE)
 	t.Equal(execPkt[1], 9 as U8) // stmtId LE
@@ -695,11 +711,20 @@ fun TestParseDsnAllowPublicKeyRetrieval(t: ^testing.Test) {
 	}
 
 	// Invalid values must return a clear error, never be silently ignored
-	let invalidDsn = ["mysql://root@127.0.0.1/db?allowPublicKeyRetrieval=yes", "mysql://root@127.0.0.1/db?allowPublicKeyRetrieval=", "mysql://root@127.0.0.1/db?allowPublicKeyRetrieval=1", "mysql://root@127.0.0.1/db?allowPublicKeyRetrieval=0", "mysql://root@127.0.0.1/db?charset=utf8mb4&allowPublicKeyRetrieval=on"]
+	let invalidDsn = [
+		"mysql://root@127.0.0.1/db?allowPublicKeyRetrieval=yes",
+		"mysql://root@127.0.0.1/db?allowPublicKeyRetrieval=",
+		"mysql://root@127.0.0.1/db?allowPublicKeyRetrieval=1",
+		"mysql://root@127.0.0.1/db?allowPublicKeyRetrieval=0",
+		"mysql://root@127.0.0.1/db?charset=utf8mb4&allowPublicKeyRetrieval=on",
+	]
 	for dsn in invalidDsn {
 		match ParseDsn(dsn) {
 			.Ok(_) => t.Fail("expected invalid allowPublicKeyRetrieval error for: " + dsn)
-			.Err(e) => t.Assert(e.message.Contains("allowPublicKeyRetrieval"), "error must mention allowPublicKeyRetrieval: " + e.ToString())
+			.Err(e) => t.Assert(
+				e.message.Contains("allowPublicKeyRetrieval"),
+				"error must mention allowPublicKeyRetrieval: " + e.ToString(),
+			)
 		}
 	}
 }
@@ -714,17 +739,23 @@ fun MockReadOnePacket(stream: net.TcpStream) -> List[U8] ! String {
 			.Ok(n) => n
 			.Err(e) => return .Err(e.ToString())
 		}
-		if got == 0 { return .Err("mock: EOF reading header") }
+		if got == 0 {
+			return .Err("mock: EOF reading header")
+		}
 	}
-	let need = hdr[0] as I64 + (hdr[1] as I64 << 8) + (hdr[2] as I64 << 16)
-	if need == 0 { return .Ok(List[U8].WithCapacity(0)) }
+	let need = hdr[0] as I64 + ((hdr[1] as I64) << 8) + ((hdr[2] as I64) << 16)
+	if need == 0 {
+		return .Ok(List[U8].WithCapacity(0))
+	}
 	let payload: List[U8] = List[U8].WithCapacity(need)
 	for payload.Len() < need {
 		let got = match s.Read(payload, need - payload.Len()) {
 			.Ok(n) => n
 			.Err(e) => return .Err(e.ToString())
 		}
-		if got == 0 { return .Err("mock: EOF reading payload") }
+		if got == 0 {
+			return .Err("mock: EOF reading payload")
+		}
 	}
 	.Ok(payload)
 }
@@ -736,18 +767,24 @@ fun MockReadOnePacketTls(var stream: tls.TlsStream) -> List[U8] ! String {
 			.Ok(v) => v
 			.Err(e) => return .Err(e)
 		}
-		if chunk.Len() == 0 { return .Err("mock tls: EOF reading header") }
+		if chunk.Len() == 0 {
+			return .Err("mock tls: EOF reading header")
+		}
 		hdr.AppendSlice(chunk.AsSlice())
 	}
-	let need = hdr[0] as I64 + (hdr[1] as I64 << 8) + (hdr[2] as I64 << 16)
-	if need == 0 { return .Ok(List[U8].WithCapacity(0)) }
+	let need = hdr[0] as I64 + ((hdr[1] as I64) << 8) + ((hdr[2] as I64) << 16)
+	if need == 0 {
+		return .Ok(List[U8].WithCapacity(0))
+	}
 	let payload: List[U8] = List[U8].WithCapacity(need)
 	for payload.Len() < need {
 		let chunk = match stream.Read(need - payload.Len()) {
 			.Ok(v) => v
 			.Err(e) => return .Err(e)
 		}
-		if chunk.Len() == 0 { return .Err("mock tls: EOF reading payload") }
+		if chunk.Len() == 0 {
+			return .Err("mock tls: EOF reading payload")
+		}
 		payload.AppendSlice(chunk.AsSlice())
 	}
 	.Ok(payload)
@@ -765,10 +802,18 @@ fun MockSendPacket(stream: net.TcpStream, payload: List[U8], seq: U8) {
 fun MockSendPacketFragmented(stream: net.TcpStream, payload: List[U8], seq: U8, fragmentSize: I64) {
 	var s = stream
 	let framed = EncodePacket(payload, seq)
-	let step = if fragmentSize > 0 { fragmentSize } else { framed.Len() }
+	let step = if fragmentSize > 0 {
+		fragmentSize
+	} else {
+		framed.Len()
+	}
 	var off: I64 = 0
 	for off < framed.Len() {
-		let end = if off + step > framed.Len() { framed.Len() } else { off + step }
+		let end = if off + step > framed.Len() {
+			framed.Len()
+		} else {
+			off + step
+		}
 		match io.WriteAll(var s, framed[off..end]) {
 			.Ok(_) => {}
 			.Err(_) => {}
@@ -824,11 +869,13 @@ fun TestLoopbackMockServerHandshakeAndQuery(t: ^testing.Test) {
 			i += 1
 		}
 		hs.Push(0 as U8)
-		let srvCaps = CLIENT_LONG_PASSWORD | CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH | CLIENT_CONNECT_WITH_DB | CLIENT_DEPRECATE_EOF | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA
-		WriteU16Le(hs, (srvCaps & 0xFFFF as U32) as U16)
+		let srvCaps = CLIENT_LONG_PASSWORD | CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION |
+			CLIENT_PLUGIN_AUTH | CLIENT_CONNECT_WITH_DB | CLIENT_DEPRECATE_EOF |
+			CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA
+		WriteU16Le(hs, (srvCaps & (0xFFFF as U32)) as U16)
 		hs.Push(45 as U8)
 		WriteU16Le(hs, SERVER_STATUS_AUTOCOMMIT)
-		WriteU16Le(hs, (srvCaps >> 16 as U32 & 0xFFFF as U32) as U16)
+		WriteU16Le(hs, ((srvCaps >> (16 as U32)) & (0xFFFF as U32)) as U16)
 		hs.Push(21 as U8)
 		i = 0
 		for i < 10 {
@@ -906,9 +953,13 @@ fun TestLoopbackMockServerHandshakeAndQuery(t: ^testing.Test) {
 				.Ok(p) => p
 				.Err(_) => break
 			}
-			if cmdPkt.Len() == 0 { break }
+			if cmdPkt.Len() == 0 {
+				break
+			}
 			let cmd = cmdPkt[0]
-			if cmd == COM_QUIT { break }
+			if cmd == COM_QUIT {
+				break
+			}
 			if cmd == COM_PING {
 				MockSendPacket(srv, authOk, 1 as U8)
 			} else if cmd == COM_QUERY {
@@ -921,7 +972,9 @@ fun TestLoopbackMockServerHandshakeAndQuery(t: ^testing.Test) {
 				WriteLenEncString(rowPkt, "777")
 				WriteLenEncString(rowPkt, "lin-lang")
 				MockSendPacket(srv, rowPkt, 4 as U8)
-				let endOk: List[U8] = [0xFE as U8, 0 as U8, 0 as U8, 2 as U8, 0 as U8, 0 as U8, 0 as U8]
+				let endOk: List[U8] = [
+					0xFE as U8, 0 as U8, 0 as U8, 2 as U8, 0 as U8, 0 as U8, 0 as U8,
+				]
 				MockSendPacket(srv, endOk, 5 as U8)
 			} else if cmd == COM_STMT_PREPARE {
 				// 1 param, 2 result columns, stmt_id = 1
@@ -944,7 +997,9 @@ fun TestLoopbackMockServerHandshakeAndQuery(t: ^testing.Test) {
 				WriteU64Le(binRow, 888 as U64)
 				WriteLenEncString(binRow, "binary-ok")
 				MockSendPacket(srv, binRow, 4 as U8)
-				let endOk: List[U8] = [0xFE as U8, 0 as U8, 0 as U8, 2 as U8, 0 as U8, 0 as U8, 0 as U8]
+				let endOk: List[U8] = [
+					0xFE as U8, 0 as U8, 0 as U8, 2 as U8, 0 as U8, 0 as U8, 0 as U8,
+				]
 				MockSendPacket(srv, endOk, 5 as U8)
 			} else if cmd == COM_STMT_CLOSE {
 				// No response per MySQL protocol
@@ -1040,7 +1095,10 @@ fun TestP0IpLiteralAuthSecurityAndRandomFailure(t: ^testing.Test) {
 		.Ok(_) => t.Fail("mysql_clear_password must be rejected over plaintext TCP")
 	}
 	match ComputePluginAuthResponse("unknown_auth_plugin", "pw", nonce) {
-		.Err(e) => t.Assert(e.message.Contains("unsupported authentication plugin"), "unknown plugin error message: " + e.message)
+		.Err(e) => t.Assert(
+			e.message.Contains("unsupported authentication plugin"),
+			"unknown plugin error message: " + e.message,
+		)
 		.Ok(_) => t.Fail("unknown authentication plugin must fail")
 	}
 	match ComputePluginAuthResponse(AUTH_PLUGIN_NATIVE, "pw", nonce) {
@@ -1053,11 +1111,11 @@ fun TestP0IpLiteralAuthSecurityAndRandomFailure(t: ^testing.Test) {
 	}
 
 	// MY-5: CSPRNG failure returns error (no insecure RNG fallback)
-	match GenerateOaepSeedWith(() => .Err("entropy source unavailable")) {
+	match GenerateOaepSeedWith(=> .Err("entropy source unavailable")) {
 		.Err(e) => t.Assert(e.message.Contains("CSPRNG failed"), "CSPRNG error message: " + e.message)
 		.Ok(_) => t.Fail("CSPRNG failure must not fall back to insecure RNG")
 	}
-	match GenerateOaepSeedWith(() => .Ok([1 as U8, 2 as U8])) {
+	match GenerateOaepSeedWith(=> .Ok([1 as U8, 2 as U8])) {
 		.Err(e) => t.Assert(e.message.Contains("invalid seed length"), "bad seed length error: " + e.message)
 		.Ok(_) => t.Fail("wrong CSPRNG seed length must fail")
 	}
@@ -1085,10 +1143,10 @@ fun TestP0HandshakeAuthDataLenZeroFloatPrecisionAndTrailingBytes(t: ^testing.Tes
 	}
 	hsRaw.Push(0 as U8)
 	let caps = CLIENT_LONG_PASSWORD | CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH
-	WriteU16Le(hsRaw, (caps & 0xFFFF as U32) as U16)
+	WriteU16Le(hsRaw, (caps & (0xFFFF as U32)) as U16)
 	hsRaw.Push(45 as U8)
 	WriteU16Le(hsRaw, SERVER_STATUS_AUTOCOMMIT)
-	WriteU16Le(hsRaw, (caps >> 16 as U32 & 0xFFFF as U32) as U16)
+	WriteU16Le(hsRaw, ((caps >> (16 as U32)) & (0xFFFF as U32)) as U16)
 	hsRaw.Push(0 as U8) // auth_plugin_data_len = 0
 	i = 0
 	for i < 10 {
@@ -1174,11 +1232,12 @@ fun MockBuildNativeHandshake() -> List[U8] {
 		i += 1
 	}
 	hs.Push(0 as U8)
-	let caps = CLIENT_LONG_PASSWORD | CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH | CLIENT_CONNECT_WITH_DB | CLIENT_DEPRECATE_EOF | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA
-	WriteU16Le(hs, (caps & 0xFFFF as U32) as U16)
+	let caps = CLIENT_LONG_PASSWORD | CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH |
+		CLIENT_CONNECT_WITH_DB | CLIENT_DEPRECATE_EOF | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA
+	WriteU16Le(hs, (caps & (0xFFFF as U32)) as U16)
 	hs.Push(45 as U8)
 	WriteU16Le(hs, SERVER_STATUS_AUTOCOMMIT)
-	WriteU16Le(hs, (caps >> 16 as U32 & 0xFFFF as U32) as U16)
+	WriteU16Le(hs, ((caps >> (16 as U32)) & (0xFFFF as U32)) as U16)
 	hs.Push(21 as U8)
 	i = 0
 	for i < 10 {
@@ -1219,11 +1278,13 @@ fun MockBuildTlsHandshake(connId: U32) -> List[U8] {
 		i += 1
 	}
 	hs.Push(0 as U8)
-	let caps = CLIENT_LONG_PASSWORD | CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH | CLIENT_CONNECT_WITH_DB | CLIENT_DEPRECATE_EOF | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA | CLIENT_SSL
-	WriteU16Le(hs, (caps & 0xFFFF as U32) as U16)
+	let caps = CLIENT_LONG_PASSWORD | CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH |
+		CLIENT_CONNECT_WITH_DB | CLIENT_DEPRECATE_EOF | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA |
+		CLIENT_SSL
+	WriteU16Le(hs, (caps & (0xFFFF as U32)) as U16)
 	hs.Push(45 as U8)
 	WriteU16Le(hs, SERVER_STATUS_AUTOCOMMIT)
-	WriteU16Le(hs, (caps >> 16 as U32 & 0xFFFF as U32) as U16)
+	WriteU16Le(hs, ((caps >> (16 as U32)) & (0xFFFF as U32)) as U16)
 	hs.Push(21 as U8)
 	i = 0
 	for i < 10 {
@@ -1307,7 +1368,10 @@ fun TestP0OutOfOrderSequenceRejected(t: ^testing.Test) {
 			t.Fail("expected out-of-order sequence to fail connect")
 		}
 		.Err(err) => {
-			t.Assert(err.message.Contains("out-of-order packet sequence"), "expected sequence error, got: " + err.message)
+			t.Assert(
+				err.message.Contains("out-of-order packet sequence"),
+				"expected sequence error, got: " + err.message,
+			)
 		}
 	}
 	_ = <-doneCh ?? ""
@@ -1437,7 +1501,10 @@ fun TestP1RecvPayloadOverLimitRejectedAndCloses(t: ^testing.Test) {
 	}
 	match conn.RecvPayloadWithChunkLimit(64) {
 		.Ok(_) => t.Fail("expected cumulative payload limit error")
-		.Err(err) => t.Assert(err.message.Contains("payload exceeds maximum size"), "expected payload limit error, got: " + err.message)
+		.Err(err) => t.Assert(
+			err.message.Contains("payload exceeds maximum size"),
+			"expected payload limit error, got: " + err.message,
+		)
 	}
 	t.Assert(conn.IsClosed(), "connection must be marked closed after payload limit error")
 	if let .Ok(_) = conn.Ping() {
@@ -1489,9 +1556,13 @@ fun TestP1FragmentedLargePacketAndCompaction(t: ^testing.Test) {
 				.Ok(p) => p
 				.Err(_) => break
 			}
-			if cmdPkt.Len() == 0 { break }
+			if cmdPkt.Len() == 0 {
+				break
+			}
 			let cmd = cmdPkt[0]
-			if cmd == COM_QUIT { break }
+			if cmd == COM_QUIT {
+				break
+			}
 			if cmd == COM_PING {
 				MockSendPacket(srv, MockOkPacket(SERVER_STATUS_AUTOCOMMIT), 1 as U8)
 			} else if cmd == COM_QUERY {
@@ -1611,9 +1682,13 @@ fun TestP0MultiResultSetDrainsCompletely(t: ^testing.Test) {
 				.Ok(p) => p
 				.Err(_) => break
 			}
-			if cmdPkt.Len() == 0 { break }
+			if cmdPkt.Len() == 0 {
+				break
+			}
 			let cmd = cmdPkt[0]
-			if cmd == COM_QUIT { break }
+			if cmd == COM_QUIT {
+				break
+			}
 			if cmd == COM_PING {
 				MockSendPacket(srv, MockOkPacket(SERVER_STATUS_AUTOCOMMIT), 1 as U8)
 			} else if cmd == COM_QUERY {
@@ -1704,9 +1779,13 @@ fun TestP0PoolRollbackOnTransactionServerError(t: ^testing.Test) {
 				.Ok(p) => p
 				.Err(_) => break
 			}
-			if cmdPkt.Len() == 0 { break }
+			if cmdPkt.Len() == 0 {
+				break
+			}
 			let cmd = cmdPkt[0]
-			if cmd == COM_QUIT { break }
+			if cmd == COM_QUIT {
+				break
+			}
 			if cmd == COM_QUERY {
 				let sql = BytesToString(SliceBytes(cmdPkt, 1, cmdPkt.Len()))
 				if sql == "START TRANSACTION" {
@@ -1792,9 +1871,13 @@ fun TestP0PoolMaxOpenAndConcurrency(t: ^testing.Test) {
 						.Ok(p) => p
 						.Err(_) => break
 					}
-					if cmdPkt.Len() == 0 { break }
+					if cmdPkt.Len() == 0 {
+						break
+					}
 					let cmd = cmdPkt[0]
-					if cmd == COM_QUIT { break }
+					if cmd == COM_QUIT {
+						break
+					}
 					if cmd == COM_PING {
 						MockSendPacket(srv, MockOkPacket(SERVER_STATUS_AUTOCOMMIT), 1 as U8)
 					} else if cmd == COM_QUERY {
@@ -1872,9 +1955,13 @@ fun TestP0PoolMaxOpenAndConcurrency(t: ^testing.Test) {
 							.Ok(p) => p
 							.Err(_) => break
 						}
-						if cmdPkt.Len() == 0 { break }
+						if cmdPkt.Len() == 0 {
+							break
+						}
 						let cmd = cmdPkt[0]
-						if cmd == COM_QUIT { break }
+						if cmd == COM_QUIT {
+							break
+						}
 						if cmd == COM_PING {
 							MockSendPacket(srv, MockOkPacket(SERVER_STATUS_AUTOCOMMIT), 1 as U8)
 						} else if cmd == COM_QUERY {
@@ -2005,9 +2092,13 @@ fun TestStmtCacheReuseAndCaseInsensitiveColumnIndex(t: ^testing.Test) {
 				.Ok(p) => p
 				.Err(_) => break
 			}
-			if cmdPkt.Len() == 0 { break }
+			if cmdPkt.Len() == 0 {
+				break
+			}
 			let cmd = cmdPkt[0]
-			if cmd == COM_QUIT { break }
+			if cmd == COM_QUIT {
+				break
+			}
 			if cmd == COM_STMT_PREPARE {
 				*counts = *counts + 1
 				let prepOk: List[U8] = [0x00 as U8]
@@ -2203,15 +2294,19 @@ fun TestStmtCacheEvictsOldestWhenFull(t: ^testing.Test) {
 				.Ok(p) => p
 				.Err(_) => break
 			}
-			if cmdPkt.Len() == 0 { break }
+			if cmdPkt.Len() == 0 {
+				break
+			}
 			let cmd = cmdPkt[0]
-			if cmd == COM_QUIT { break }
+			if cmd == COM_QUIT {
+				break
+			}
 			if cmd == COM_STMT_PREPARE {
 				let stmtIdBox = box (0 as U32)
-				stats.With((st) => {
+				stats.With { st =>
 					(*st).prepares += 1
 					*stmtIdBox = (*st).prepares as U32
-				})
+				}
 				let stmtId = *stmtIdBox
 				let prepOk: List[U8] = [0x00 as U8]
 				WriteU32Le(prepOk, stmtId)
@@ -2230,13 +2325,18 @@ fun TestStmtCacheEvictsOldestWhenFull(t: ^testing.Test) {
 				MockSendPacket(srv, MockEofOkPacket(SERVER_STATUS_AUTOCOMMIT), 4 as U8)
 			} else if cmd == COM_STMT_CLOSE {
 				let hasId = cmdPkt.Len() >= 5
-				let id = if hasId { cmdPkt[1] as U32 | cmdPkt[2] as U32 << 8 | cmdPkt[3] as U32 << 16 | cmdPkt[4] as U32 << 24 } else { 0 as U32 }
-				stats.With((st) => {
+				let id = if hasId {
+					(cmdPkt[1] as U32) | ((cmdPkt[2] as U32) << 8) |
+						((cmdPkt[3] as U32) << 16) | ((cmdPkt[4] as U32) << 24)
+				} else {
+					0 as U32
+				}
+				stats.With { st =>
 					(*st).closes += 1
 					if hasId {
 						(*st).closedIds.Push(id)
 					}
-				})
+				}
 			}
 		}
 		srv.Close()
@@ -2341,9 +2441,13 @@ fun TestStmtCacheEvictionCloseStmtFailureKeepsCacheConsistent(t: ^testing.Test) 
 				.Ok(p) => p
 				.Err(_) => break
 			}
-			if cmdPkt.Len() == 0 { break }
+			if cmdPkt.Len() == 0 {
+				break
+			}
 			let cmd = cmdPkt[0]
-			if cmd == COM_QUIT { break }
+			if cmd == COM_QUIT {
+				break
+			}
 			if cmd == COM_STMT_PREPARE {
 				*prepares = *prepares + 1
 				let stmtId = *prepares as U32
@@ -2397,7 +2501,10 @@ fun TestStmtCacheEvictionCloseStmtFailureKeepsCacheConsistent(t: ^testing.Test) 
 		.Ok(_) => t.Fail("expected eviction CloseStmt failure")
 		.Err(err) => {
 			t.Assert(!err.IsServerError(), "transport CloseStmt failure must be a client error")
-			t.Assert(err.message.Contains("tcp send error") || err.message.Contains("connection is closed"), "unexpected CloseStmt failure: " + err.message)
+			t.Assert(
+				err.message.Contains("tcp send error") || err.message.Contains("connection is closed"),
+				"unexpected CloseStmt failure: " + err.message,
+			)
 		}
 	}
 	// No 65th prepare was sent, and the cache dropped only the evicted oldest entry.
@@ -2457,9 +2564,13 @@ fun TestPoolRecoversAfterClientSidePreparedError(t: ^testing.Test) {
 					.Ok(p) => p
 					.Err(_) => break
 				}
-				if cmdPkt.Len() == 0 { break }
+				if cmdPkt.Len() == 0 {
+					break
+				}
 				let cmd = cmdPkt[0]
-				if cmd == COM_QUIT { break }
+				if cmd == COM_QUIT {
+					break
+				}
 				if cmd == COM_STMT_PREPARE {
 					if connIdx == 0 {
 						// Abort the first connection mid-prepare with a transport error.
@@ -2534,11 +2645,12 @@ fun MockBuildCachingSha2Handshake(connId: U32) -> List[U8] {
 		i += 1
 	}
 	hs.Push(0 as U8)
-	let caps = CLIENT_LONG_PASSWORD | CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH | CLIENT_CONNECT_WITH_DB | CLIENT_DEPRECATE_EOF | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA
-	WriteU16Le(hs, (caps & 0xFFFF as U32) as U16)
+	let caps = CLIENT_LONG_PASSWORD | CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH |
+		CLIENT_CONNECT_WITH_DB | CLIENT_DEPRECATE_EOF | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA
+	WriteU16Le(hs, (caps & (0xFFFF as U32)) as U16)
 	hs.Push(45 as U8)
 	WriteU16Le(hs, SERVER_STATUS_AUTOCOMMIT)
-	WriteU16Le(hs, (caps >> 16 as U32 & 0xFFFF as U32) as U16)
+	WriteU16Le(hs, ((caps >> (16 as U32)) & (0xFFFF as U32)) as U16)
 	hs.Push(21 as U8)
 	i = 0
 	for i < 10 {
@@ -2563,7 +2675,11 @@ fun MockBuildCachingSha2Handshake(connId: U32) -> List[U8] {
 }
 
 fun MockCachingSha2PublicPem() -> String {
-	"-----BEGIN PUBLIC KEY-----\n" + "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDBPlhFVlEwwe4HmWEp3myKoaoy\n" + "tPUnNgzy8OQ6YM4BAT9Q3azTLJ0b1OSMOAosJoED4FmvVIo/oFd+tvZoJgRW7V5k\n" + "HaIOircf/5McCq9kDo/VGPYlvq9cGCLqAwJWL+y6cGHMAT8zIhayuZglFeA+fgPU\n" + "3MgR+lGWf0Ug3yAg9QIDAQAB\n" + "-----END PUBLIC KEY-----\n"
+	"-----BEGIN PUBLIC KEY-----\n" +
+		"MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDBPlhFVlEwwe4HmWEp3myKoaoy\n" +
+		"tPUnNgzy8OQ6YM4BAT9Q3azTLJ0b1OSMOAosJoED4FmvVIo/oFd+tvZoJgRW7V5k\n" +
+		"HaIOircf/5McCq9kDo/VGPYlvq9cGCLqAwJWL+y6cGHMAT8zIhayuZglFeA+fgPU\n" +
+		"3MgR+lGWf0Ug3yAg9QIDAQAB\n" + "-----END PUBLIC KEY-----\n"
 }
 
 @Test
@@ -2635,7 +2751,10 @@ fun TestP0CachingSha2RejectsPublicKeyRetrievalByDefault(t: ^testing.Test) {
 		.Err(err) => {
 			t.Assert(!err.IsServerError(), "expected client-side security error")
 			t.Equal(err.code, 0 as U16)
-			t.Assert(err.message.Contains("allowPublicKeyRetrieval"), "error must mention allowPublicKeyRetrieval: " + err.message)
+			t.Assert(
+				err.message.Contains("allowPublicKeyRetrieval"),
+				"error must mention allowPublicKeyRetrieval: " + err.message,
+			)
 			t.Assert(err.message.Contains("TLS"), "error must mention enabling TLS: " + err.message)
 			t.Assert(err.message.Contains("plaintext"), "error must mention plaintext TCP: " + err.message)
 		}
@@ -2716,7 +2835,9 @@ fun TestP0CachingSha2ExplicitAllowPublicKeyRetrievalSucceeds(t: ^testing.Test) {
 		for {
 			match MockReadOnePacket(srv) {
 				.Ok(pkt) => {
-					if pkt.Len() == 0 || pkt[0] == COM_QUIT { break }
+					if pkt.Len() == 0 || pkt[0] == COM_QUIT {
+						break
+					}
 				}
 				.Err(_) => break
 			}
@@ -2776,7 +2897,7 @@ fun TestMysqlConfigBackwardCompatibleLiteralAndTlsDefaults(t: ^testing.Test) {
 fun TestLoopbackTlsEd25519HandshakeAndQuery(t: ^testing.Test) {
 	// RW-3: CLIENT_SSL TLS 1.3 upgrade with custom root CA (self-signed Ed25519), then
 	// a real MySQL handshake + text query over the encrypted transport.
-	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+	let srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail("SelfSignedEd25519 failed: " + e)
@@ -2817,8 +2938,9 @@ fun TestLoopbackTlsEd25519HandshakeAndQuery(t: ^testing.Test) {
 			_ = doneCh <- "expected 32-byte SSLRequest, got " + sslReq.Len().ToString()
 			return
 		}
-		let caps = sslReq[0] as U32 | sslReq[1] as U32 << 8 | sslReq[2] as U32 << 16 | sslReq[3] as U32 << 24
-		if caps & CLIENT_SSL == 0 as U32 {
+		let caps = (sslReq[0] as U32) | ((sslReq[1] as U32) << 8) | ((sslReq[2] as U32) << 16) |
+			((sslReq[3] as U32) << 24)
+		if (caps & CLIENT_SSL) == 0 as U32 {
 			srv.Close()
 			_ = doneCh <- "SSLRequest missing CLIENT_SSL capability"
 			return
@@ -2851,20 +2973,32 @@ fun TestLoopbackTlsEd25519HandshakeAndQuery(t: ^testing.Test) {
 				.Ok(p) => p
 				.Err(_) => break
 			}
-			if cmdPkt.Len() == 0 { break }
+			if cmdPkt.Len() == 0 {
+				break
+			}
 			let cmd = cmdPkt[0]
-			if cmd == COM_QUIT { break }
+			if cmd == COM_QUIT {
+				break
+			}
 			if cmd == COM_PING {
 				MockSendPacketTls(var secure, MockOkPacket(SERVER_STATUS_AUTOCOMMIT), 1 as U8)
 			} else if cmd == COM_QUERY {
 				MockSendPacketTls(var secure, [2 as U8], 1 as U8)
 				MockSendPacketTls(var secure, BuildMockColDef("id", MYSQL_TYPE_LONGLONG, 63 as U16, 0 as U16), 2 as U8)
-				MockSendPacketTls(var secure, BuildMockColDef("name", MYSQL_TYPE_VAR_STRING, 45 as U16, 0 as U16), 3 as U8)
+				MockSendPacketTls(
+					var secure,
+					BuildMockColDef("name", MYSQL_TYPE_VAR_STRING, 45 as U16, 0 as U16),
+					3 as U8,
+				)
 				let rowPkt: List[U8] = []
 				WriteLenEncString(rowPkt, "777")
 				WriteLenEncString(rowPkt, "lin-tls")
 				MockSendPacketTls(var secure, rowPkt, 4 as U8)
-				MockSendPacketTls(var secure, [0xFE as U8, 0 as U8, 0 as U8, 2 as U8, 0 as U8, 0 as U8, 0 as U8], 5 as U8)
+				MockSendPacketTls(
+					var secure,
+					[0xFE as U8, 0 as U8, 0 as U8, 2 as U8, 0 as U8, 0 as U8, 0 as U8],
+					5 as U8,
+				)
 			}
 		}
 		secure.Close()
@@ -2911,14 +3045,14 @@ fun TestLoopbackTlsEd25519HandshakeAndQuery(t: ^testing.Test) {
 @Test
 fun TestTlsRejectsUntrustedCertificate(t: ^testing.Test) {
 	// A self-signed server certificate not present in the configured root CA must be rejected.
-	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+	let srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail("SelfSignedEd25519 failed: " + e)
 			return
 		}
 	}
-	var otherCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+	let otherCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail("SelfSignedEd25519 other failed: " + e)
@@ -2972,8 +3106,14 @@ fun TestTlsRejectsUntrustedCertificate(t: ^testing.Test) {
 		}
 		.Err(err) => {
 			t.Assert(!err.IsServerError(), "expected client-side TLS error")
-			t.Assert(err.message.Contains("tls handshake failed"), "expected TLS handshake failure, got: " + err.message)
-			t.Assert(err.message.Contains("certificate") || err.message.Contains("unknown authority"), "expected certificate error, got: " + err.message)
+			t.Assert(
+				err.message.Contains("tls handshake failed"),
+				"expected TLS handshake failure, got: " + err.message,
+			)
+			t.Assert(
+				err.message.Contains("certificate") || err.message.Contains("unknown authority"),
+				"expected certificate error, got: " + err.message,
+			)
 		}
 	}
 	let res = <-doneCh ?? ""
@@ -2984,7 +3124,7 @@ fun TestTlsRejectsUntrustedCertificate(t: ^testing.Test) {
 @Test
 fun TestTlsRejectsHostnameMismatch(t: ^testing.Test) {
 	// Valid root CA but a mismatched serverName must be rejected (no cleartext fallback).
-	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+	let srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail("SelfSignedEd25519 failed: " + e)
@@ -3038,7 +3178,10 @@ fun TestTlsRejectsHostnameMismatch(t: ^testing.Test) {
 		}
 		.Err(err) => {
 			t.Assert(!err.IsServerError(), "expected client-side TLS error")
-			t.Assert(err.message.Contains("tls handshake failed"), "expected TLS handshake failure, got: " + err.message)
+			t.Assert(
+				err.message.Contains("tls handshake failed"),
+				"expected TLS handshake failure, got: " + err.message,
+			)
 			t.Assert(err.message.Contains("hostname"), "expected hostname mismatch error, got: " + err.message)
 		}
 	}
@@ -3136,9 +3279,13 @@ fun TestLoopbackIpv6HandshakeAndQuery(t: ^testing.Test) {
 				.Ok(p) => p
 				.Err(_) => break
 			}
-			if cmdPkt.Len() == 0 { break }
+			if cmdPkt.Len() == 0 {
+				break
+			}
 			let cmd = cmdPkt[0]
-			if cmd == COM_QUIT { break }
+			if cmd == COM_QUIT {
+				break
+			}
 			if cmd == COM_QUERY {
 				MockSendPacket(srv, [1 as U8], 1 as U8)
 				MockSendPacket(srv, BuildMockColDef("v6", MYSQL_TYPE_VAR_STRING, 45 as U16, 0 as U16), 2 as U8)
@@ -3187,7 +3334,7 @@ fun TestLoopbackIpv6HandshakeAndQuery(t: ^testing.Test) {
 fun TestLoopbackTlsCachingSha2FullAuthUsesSecureChannel(t: ^testing.Test) {
 	// Over TLS 1.3 caching_sha2_password full-auth sends the NUL-terminated password on the
 	// encrypted channel (no RSA public key retrieval), while ZD-1 default stays false.
-	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+	let srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail("SelfSignedEd25519 failed: " + e)
@@ -3215,10 +3362,10 @@ fun TestLoopbackTlsCachingSha2FullAuthUsesSecureChannel(t: ^testing.Test) {
 		}
 		srv.SetReadTimeout(time.Duration.FromMillis(5000))
 		let hs = MockBuildCachingSha2Handshake(404 as U32)
-		let capsLow = hs[25] as U32 | hs[26] as U32 << 8
-		let patched = capsLow | CLIENT_SSL & 0xFFFF as U32
-		hs[25] = (patched & 0xFF as U32) as U8
-		hs[26] = (patched >> 8 as U32 & 0xFF as U32) as U8
+		let capsLow = (hs[25] as U32) | ((hs[26] as U32) << 8)
+		let patched = capsLow | (CLIENT_SSL & (0xFFFF as U32))
+		hs[25] = (patched & (0xFF as U32)) as U8
+		hs[26] = ((patched >> (8 as U32)) & (0xFF as U32)) as U8
 		MockSendPacket(srv, hs, 0 as U8)
 		match MockReadOnePacket(srv) {
 			.Ok(_) => {}
@@ -3265,7 +3412,9 @@ fun TestLoopbackTlsCachingSha2FullAuthUsesSecureChannel(t: ^testing.Test) {
 					.Ok(p) => p
 					.Err(_) => break
 				}
-				if cmdPkt.Len() == 0 || cmdPkt[0] == COM_QUIT { break }
+				if cmdPkt.Len() == 0 || cmdPkt[0] == COM_QUIT {
+					break
+				}
 			}
 		}
 		secure.Close()
@@ -3301,7 +3450,9 @@ fun TestLiveMysqlDockerIntegration(t: ^testing.Test) {
 		.Some(v) => v
 		.None => return
 	}
-	if dsn.Len() == 0 { return }
+	if dsn.Len() == 0 {
+		return
+	}
 
 	let baseCfg = match ParseDsn(dsn) {
 		.Ok(c) => c
@@ -3342,7 +3493,10 @@ fun TestLiveMysqlDockerIntegration(t: ^testing.Test) {
 
 	// 3. DDL: create fresh test table
 	_ = conn1.Exec("DROP TABLE IF EXISTS lin_mysql_it_items")
-	let ddl = "CREATE TABLE lin_mysql_it_items (" + "id BIGINT AUTO_INCREMENT PRIMARY KEY, " + "code VARCHAR(64) NOT NULL UNIQUE, " + "qty BIGINT NOT NULL, " + "uval BIGINT UNSIGNED NULL, " + "price DOUBLE NULL, " + "active TINYINT(1) NOT NULL, " + "raw_data VARBINARY(64) NULL, " + "note VARCHAR(128) NULL" + ")"
+	let ddl = "CREATE TABLE lin_mysql_it_items (" + "id BIGINT AUTO_INCREMENT PRIMARY KEY, " +
+		"code VARCHAR(64) NOT NULL UNIQUE, " + "qty BIGINT NOT NULL, " +
+		"uval BIGINT UNSIGNED NULL, " + "price DOUBLE NULL, " + "active TINYINT(1) NOT NULL, " +
+		"raw_data VARBINARY(64) NULL, " + "note VARCHAR(128) NULL" + ")"
 	if let .Err(err) = conn1.Exec(ddl) {
 		t.Fail("CREATE TABLE failed: " + err.ToString())
 		conn1.Close()
@@ -3397,8 +3551,19 @@ fun TestLiveMysqlDockerIntegration(t: ^testing.Test) {
 
 	// 5. Binary prepared statements (Prepare / ExecuteStmt / QueryStmt / CloseStmt & ExecParams / QueryParams)
 	let blobVal: List[U8] = [0x00 as U8, 0x01 as U8, 0x7F as U8, 0x80 as U8, 0xFE as U8, 0xFF as U8]
-	let insParams: List[MysqlValue] = [MysqlValue.Text("bin-1"), MysqlValue.Int(-9876543210), MysqlValue.Uint(9999999999999999999 as U64), MysqlValue.Float(-42.125), MysqlValue.Bool(false), MysqlValue.Bytes(blobVal), MysqlValue.Null]
-	match conn1.ExecParams("INSERT INTO lin_mysql_it_items (code, qty, uval, price, active, raw_data, note) VALUES (?, ?, ?, ?, ?, ?, ?)", insParams) {
+	let insParams: List[MysqlValue] = [
+		MysqlValue.Text("bin-1"),
+		MysqlValue.Int(-9876543210),
+		MysqlValue.Uint(9999999999999999999 as U64),
+		MysqlValue.Float(-42.125),
+		MysqlValue.Bool(false),
+		MysqlValue.Bytes(blobVal),
+		MysqlValue.Null,
+	]
+	match conn1.ExecParams(
+		"INSERT INTO lin_mysql_it_items (code, qty, uval, price, active, raw_data, note) VALUES (?, ?, ?, ?, ?, ?, ?)",
+		insParams,
+	) {
 		.Ok(res) => {
 			t.Equal(res.affectedRows, 1 as U64)
 			t.Assert(res.lastInsertId >= 2 as U64, "expected lastInsertId >= 2")
@@ -3407,7 +3572,10 @@ fun TestLiveMysqlDockerIntegration(t: ^testing.Test) {
 	}
 
 	let qParams: List[MysqlValue] = [MysqlValue.Text("bin-1")]
-	match conn1.QueryParams("SELECT id, code, qty, uval, price, active, raw_data, note FROM lin_mysql_it_items WHERE code = ?", qParams) {
+	match conn1.QueryParams(
+		"SELECT id, code, qty, uval, price, active, raw_data, note FROM lin_mysql_it_items WHERE code = ?",
+		qParams,
+	) {
 		.Ok(qr) => {
 			t.Equal(qr.rows.Len(), 1)
 			let row = qr.rows[0]
@@ -3443,7 +3611,11 @@ fun TestLiveMysqlDockerIntegration(t: ^testing.Test) {
 	// 5b. Reusable PreparedStmt handle + temporal types in binary protocol
 	match conn1.Prepare("SELECT CAST(? AS DATE) AS d, CAST(? AS DATETIME(6)) AS dt, CAST(? AS FLOAT) AS flt") {
 		.Ok(stmt) => {
-			let tp: List[MysqlValue] = [MysqlValue.Text("2026-04-17"), MysqlValue.Text("2026-04-17 08:09:10.123456"), MysqlValue.Float(1.5)]
+			let tp: List[MysqlValue] = [
+				MysqlValue.Text("2026-04-17"),
+				MysqlValue.Text("2026-04-17 08:09:10.123456"),
+				MysqlValue.Float(1.5),
+			]
 			match conn1.QueryStmt(stmt, tp) {
 				.Ok(qr) => {
 					t.Equal(qr.rows.Len(), 1)

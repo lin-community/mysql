@@ -1,0 +1,117 @@
+//! Tests for `lin-community/mysql` `db.DbConn` / `OpenDatabase` / value conversions.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+import db
+
+@Test
+fun TestMysqlValueAndResultConversions(t: ^testing.Test) {
+	let maxI64: U64 = 9223372036854775807 as U64
+	let overflow: U64 = 9223372036854775808 as U64
+	let maxU64: U64 = 18446744073709551615 as U64
+
+	match MysqlValueToDb(MysqlValue.Uint(maxI64)).AsInt() {
+		.Ok(v) => t.Equal(v, 9223372036854775807, "Uint(I64::MAX) maps to Int")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match MysqlValueToDb(MysqlValue.Uint(overflow)).AsStr() {
+		.Ok(s) => t.Equal(s, "9223372036854775808", "Uint(I64::MAX+1) maps to Text")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match MysqlValueToDb(MysqlValue.Uint(maxU64)).AsStr() {
+		.Ok(s) => t.Equal(s, "18446744073709551615", "Uint(U64::MAX) maps to Text")
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	let col = ColumnDefinition41{
+		catalog: "def"
+		schema: "app"
+		table: "users"
+		orgTable: "users"
+		name: "id"
+		orgName: "id"
+		characterSet: 63u16
+		columnLength: 20u32
+		columnType: MYSQL_TYPE_LONGLONG
+		flags: 0u16
+		decimals: 0u8
+	}
+	let qr = QueryResult{ columns: [col]; rows: [MysqlRow.New([col], [MysqlValue.Int(99)])] }
+	match ConvertMysqlResult(qr, db.DbLimits.Default()) {
+		.Ok(res) => {
+			t.Equal(res.columns[0].typeName, "bigint", "mysql typeName")
+			match res.rows[0].GetInt("id") {
+				.Ok(id) => t.Equal(id, 99, "converted mysql row value")
+				.Err(e) => t.Fail(e.ToString())
+			}
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	let execRes = ConvertMysqlExecResult(ExecResult{
+		affectedRows: 3u64
+		lastInsertId: 12u64
+		statusFlags: 0u16
+		warnings: 0u16
+		info: ""
+	})
+	t.Equal(execRes.rowsAffected, 3, "mysql exec rowsAffected")
+	t.Equal(execRes.lastInsertId, 12, "mysql exec lastInsertId")
+
+	let dupErr = MapMysqlError(MysqlError{ code: 1062u16; sqlState: "23000"; message: "Duplicate entry" })
+	t.Equal(dupErr.kind, db.DbErrorKind.Constraint, "1062 maps to Constraint")
+	t.Equal(dupErr.code, "1062", "mysql error code preserved")
+	let authErr = MapMysqlError(MysqlError{ code: 1045u16; sqlState: "28000"; message: "Access denied" })
+	t.Equal(authErr.kind, db.DbErrorKind.Auth, "1045 maps to Auth")
+	let connErr = MapMysqlError(MysqlError{ code: 2002u16; sqlState: "HY000"; message: "Can't connect" })
+	t.Equal(connErr.kind, db.DbErrorKind.Connect, "2002 maps to Connect")
+	let closedKindErr = MapMysqlError(MysqlError.New(.Closed, "pool gone"))
+	t.Equal(closedKindErr.kind, db.DbErrorKind.ConnClosed, "MysqlErrorKind.Closed maps to ConnClosed")
+	let timeoutKindErr = MapMysqlError(MysqlError.New(.Timeout, "deadline"))
+	t.Equal(timeoutKindErr.kind, db.DbErrorKind.Timeout, "MysqlErrorKind.Timeout maps to Timeout")
+	let limitKindErr = MapMysqlError(MysqlError.New(.LimitExceeded, "packet too large"))
+	t.Equal(limitKindErr.kind, db.DbErrorKind.LimitExceeded, "MysqlErrorKind.LimitExceeded maps to LimitExceeded")
+	let ioKindErr = MapMysqlError(MysqlError.New(.Io, "broken pipe"))
+	t.Equal(ioKindErr.kind, db.DbErrorKind.Io, "MysqlErrorKind.Io maps to Io")
+	let ioConnErr = MapMysqlError(MysqlError.New(.Io, "failed to connect"))
+	t.Equal(ioConnErr.kind, db.DbErrorKind.Connect, "MysqlErrorKind.Io connect maps to Connect")
+}
+
+@Test
+fun TestOpenDatabaseConfigValidation(t: ^testing.Test) {
+	match OpenDatabase("not-a-dsn", 4, 2) {
+		.Ok(_) => t.Fail("expected invalid mysql DSN error")
+		.Err(e) => t.Equal(e.kind, db.DbErrorKind.InvalidConfig, "invalid mysql DSN -> InvalidConfig")
+	}
+	match OpenDatabase("mysql://u:p@127.0.0.1:3306/app", -1, 1) {
+		.Ok(_) => t.Fail("expected negative maxOpen error")
+		.Err(e) => t.Equal(e.kind, db.DbErrorKind.InvalidConfig, "negative maxOpen -> InvalidConfig")
+	}
+	match OpenDatabase("mysql://u:p@127.0.0.1:3306/app", 4, -1) {
+		.Ok(_) => t.Fail("expected negative maxIdle error")
+		.Err(e) => t.Equal(e.kind, db.DbErrorKind.InvalidConfig, "negative maxIdle -> InvalidConfig")
+	}
+	match OpenDatabaseWithLimits(
+		"mysql://u:p@127.0.0.1:3306/app",
+		4,
+		2,
+		db.DbLimits{ maxRows: 0; maxParams: 10; maxSqlBytes: 1024 },
+	) {
+		.Ok(_) => t.Fail("expected invalid DbLimits error")
+		.Err(e) => t.Equal(e.kind, db.DbErrorKind.InvalidConfig, "invalid DbLimits -> InvalidConfig")
+	}
+	match OpenDatabase("mysql://u:p@127.0.0.1:3306/app", 4, 2) {
+		.Ok(handle) => {
+			t.Equal(handle.Dialect().Name(), "mysql", "mysql dialect")
+			t.Equal(handle.DriverName(), "mysql", "mysql driver name")
+		}
+		.Err(e) => t.Fail("valid mysql DSN failed: " + e.ToString())
+	}
+	if let .Ok(pool) = MysqlPool.FromDsnWithLimits("mysql://u:p@127.0.0.1:3306/app", 4, 2) {
+		let wrapped = WrapPool(pool, db.DbLimits.Default())
+		t.Equal(wrapped.Dialect().Name(), "mysql", "wrapped mysql pool dialect")
+	} else {
+		t.Fail("MysqlPool.FromDsnWithLimits should parse valid DSN")
+	}
+}

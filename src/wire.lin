@@ -144,30 +144,34 @@ pub fun F64FromBits(bits: U64) -> F64 {
 /// Converts a 32-bit IEEE-754 binary32 bit pattern into an exact `F64`.
 pub fun DecodeFloat32Bits(bits32: U32) -> F64 {
 	let b = bits32 as U64
-	let sign64 = (b >> 31 as U64 & 1 as U64) << 63 as U64
-	let exp = b >> 23 as U64 & 0xFF as U64
-	let mant = b & 0x7FFFFF as U64
+	let sign64 = ((b >> (31 as U64)) & (1 as U64)) << (63 as U64)
+	let exp = (b >> (23 as U64)) & (0xFF as U64)
+	let mant = b & (0x7FFFFF as U64)
 
 	if exp == 0 as U64 {
-		if mant == 0 as U64 { return F64FromBits(sign64) }
+		if mant == 0 as U64 {
+			return F64FromBits(sign64)
+		}
 		var m = mant
 		var e64: U64 = 897 as U64
-		for m & 0x800000 as U64 == 0 as U64 {
-			m = m << 1 as U64
+		for (m & (0x800000 as U64)) == 0 as U64 {
+			m = m << (1 as U64)
 			e64 = e64 - 1 as U64
 		}
-		let m64 = (m & 0x7FFFFF as U64) << 29 as U64
-		return F64FromBits(sign64 | e64 << 52 as U64 | m64)
+		let m64 = (m & (0x7FFFFF as U64)) << (29 as U64)
+		return F64FromBits(sign64 | (e64 << (52 as U64)) | m64)
 	}
 
 	if exp == 0xFF as U64 {
-		if mant == 0 as U64 { return F64FromBits(sign64 | 0x7FF as U64 << 52 as U64) }
-		return F64FromBits(sign64 | 0x7FF as U64 << 52 as U64 | 0x8000000000000 as U64 | mant << 29 as U64)
+		if mant == 0 as U64 {
+			return F64FromBits(sign64 | ((0x7FF as U64) << (52 as U64)))
+		}
+		return F64FromBits(sign64 | ((0x7FF as U64) << (52 as U64)) | (0x8000000000000 as U64) | (mant << (29 as U64)))
 	}
 
 	let e64 = exp + 896 as U64
-	let m64 = mant << 29 as U64
-	F64FromBits(sign64 | e64 << 52 as U64 | m64)
+	let m64 = mant << (29 as U64)
+	F64FromBits(sign64 | (e64 << (52 as U64)) | m64)
 }
 
 fun AsciiTrim(s: String) -> String {
@@ -209,7 +213,9 @@ fun AsciiLower(s: String) -> String {
 
 /// Compares two ASCII strings case-insensitively without allocating.
 pub fun AsciiEqualFold(a: String, b: String) -> Bool {
-	if a.Len() != b.Len() { return false }
+	if a.Len() != b.Len() {
+		return false
+	}
 	var i: I64 = 0
 	for i < a.Len() {
 		var ca = a.ByteAt(i)
@@ -220,7 +226,9 @@ pub fun AsciiEqualFold(a: String, b: String) -> Bool {
 		if cb >= b'A' && cb <= b'Z' {
 			cb = (cb as I64 + 32) as U8
 		}
-		if ca != cb { return false }
+		if ca != cb {
+			return false
+		}
 		i += 1
 	}
 	true
@@ -229,20 +237,28 @@ pub fun AsciiEqualFold(a: String, b: String) -> Bool {
 /// Parses a base-10 unsigned 64-bit integer string.
 pub fun ParseU64String(s: String) -> ?U64 {
 	let t = AsciiTrim(s)
-	if t.Len() == 0 { return .None }
+	if t.Len() == 0 {
+		return .None
+	}
 	var i: I64 = 0
 	if t.ByteAt(0) == b'+' {
 		i = 1
-		if i >= t.Len() { return .None }
+		if i >= t.Len() {
+			return .None
+		}
 	}
 	var acc: U64 = 0 as U64
 	let maxDiv10: U64 = 1844674407370955161 as U64
 	let maxMod10: U64 = 5 as U64
 	for i < t.Len() {
 		let b = t.ByteAt(i)
-		if b < b'0' || b > b'9' { return .None }
+		if b < b'0' || b > b'9' {
+			return .None
+		}
 		let d = (b - b'0') as U64
-		if acc > maxDiv10 || acc == maxDiv10 && d > maxMod10 { return .None }
+		if acc > maxDiv10 || (acc == maxDiv10 && d > maxMod10) {
+			return .None
+		}
 		acc = acc * 10 as U64 + d
 		i += 1
 	}
@@ -252,7 +268,9 @@ pub fun ParseU64String(s: String) -> ?U64 {
 /// Parses a base-10 signed 64-bit integer string (including `I64_MIN`).
 pub fun ParseI64String(s: String) -> ?I64 {
 	let t = AsciiTrim(s)
-	if t.Len() == 0 { return .None }
+	if t.Len() == 0 {
+		return .None
+	}
 	var i: I64 = 0
 	var neg = false
 	let first = t.ByteAt(0)
@@ -262,16 +280,26 @@ pub fun ParseI64String(s: String) -> ?I64 {
 	} else if first == b'+' {
 		i = 1
 	}
-	if i >= t.Len() { return .None }
-	let limit: U64 = if neg { 9223372036854775808 as U64 } else { 9223372036854775807 as U64 }
+	if i >= t.Len() {
+		return .None
+	}
+	let limit: U64 = if neg {
+		9223372036854775808 as U64
+	} else {
+		9223372036854775807 as U64
+	}
 	let maxDiv10 = limit / 10 as U64
 	let maxMod10 = limit % 10 as U64
 	var acc: U64 = 0 as U64
 	for i < t.Len() {
 		let b = t.ByteAt(i)
-		if b < b'0' || b > b'9' { return .None }
+		if b < b'0' || b > b'9' {
+			return .None
+		}
 		let d = (b - b'0') as U64
-		if acc > maxDiv10 || acc == maxDiv10 && d > maxMod10 { return .None }
+		if acc > maxDiv10 || (acc == maxDiv10 && d > maxMod10) {
+			return .None
+		}
 		acc = acc * 10 as U64 + d
 		i += 1
 	}
@@ -289,7 +317,7 @@ fun Pow10F64(exp: I64) -> F64 {
 	var base = 10.0
 	var res = 1.0
 	for e > 0 {
-		if e & 1 != 0 {
+		if (e & 1) != 0 {
 			res *= base
 		}
 		base *= base
@@ -301,7 +329,9 @@ fun Pow10F64(exp: I64) -> F64 {
 /// Parses a base-10 floating-point string (supporting optional sign, decimal point, and exponent).
 pub fun ParseF64String(s: String) -> ?F64 {
 	let t = AsciiTrim(s)
-	if t.Len() == 0 { return .None }
+	if t.Len() == 0 {
+		return .None
+	}
 	var i: I64 = 0
 	var neg = false
 	if t.ByteAt(i) == b'-' {
@@ -310,7 +340,9 @@ pub fun ParseF64String(s: String) -> ?F64 {
 	} else if t.ByteAt(i) == b'+' {
 		i += 1
 	}
-	if i >= t.Len() { return .None }
+	if i >= t.Len() {
+		return .None
+	}
 
 	var digits: I64 = 0
 	var sigDigits: I64 = 0
@@ -345,7 +377,9 @@ pub fun ParseF64String(s: String) -> ?F64 {
 			break
 		}
 	}
-	if digits == 0 { return .None }
+	if digits == 0 {
+		return .None
+	}
 
 	var expVal: I64 = 0
 	if i < t.Len() && (t.ByteAt(i) == b'e' || t.ByteAt(i) == b'E') {
@@ -360,19 +394,25 @@ pub fun ParseF64String(s: String) -> ?F64 {
 		var expDigits: I64 = 0
 		for i < t.Len() {
 			let b = t.ByteAt(i)
-			if b < b'0' || b > b'9' { return .None }
+			if b < b'0' || b > b'9' {
+				return .None
+			}
 			expDigits += 1
 			if expVal < 10000 {
 				expVal = expVal * 10 + (b - b'0') as I64
 			}
 			i += 1
 		}
-		if expDigits == 0 { return .None }
+		if expDigits == 0 {
+			return .None
+		}
 		if expNeg {
 			expVal = 0 - expVal
 		}
 	}
-	if i != t.Len() { return .None }
+	if i != t.Len() {
+		return .None
+	}
 
 	let netExp = expVal + extraIntExp - fracScale
 	if netExp > 0 {
@@ -391,14 +431,18 @@ pub fun ParseF64String(s: String) -> ?F64 {
 		}
 	}
 	if neg {
-		if val == 0.0 { return .Some(F64FromBits(0x8000000000000000 as U64)) }
+		if val == 0.0 {
+			return .Some(F64FromBits(0x8000000000000000 as U64))
+		}
 		val = 0.0 - val
 	}
 	.Some(val)
 }
 
 fun FormatU64(v: U64) -> String {
-	if v == 0 as U64 { return "0" }
+	if v == 0 as U64 {
+		return "0"
+	}
 	let rev: List[U8] = []
 	var cur = v
 	for cur > 0 as U64 {
@@ -416,9 +460,13 @@ fun FormatU64(v: U64) -> String {
 }
 
 fun FormatI64(v: I64) -> String {
-	if v >= 0 { return FormatU64(v as U64) }
+	if v >= 0 {
+		return FormatU64(v as U64)
+	}
 	let uv = v as U64
-	if uv == 0x8000000000000000 as U64 { return "-9223372036854775808" }
+	if uv == 0x8000000000000000 as U64 {
+		return "-9223372036854775808"
+	}
 	"-" + FormatU64((0 - v) as U64)
 }
 
@@ -441,32 +489,32 @@ fun FormatPadDigits(v: I64, width: I64) -> String {
 /// Appends a 16-bit unsigned little-endian integer to `out`.
 pub fun WriteU16Le(out: List[U8], v: U16) {
 	let n = v as U64
-	out.Push((n & 0xFF as U64) as U8)
-	out.Push((n >> 8 as U64 & 0xFF as U64) as U8)
+	out.Push((n & (0xFF as U64)) as U8)
+	out.Push(((n >> (8 as U64)) & (0xFF as U64)) as U8)
 }
 
 /// Appends a 24-bit unsigned little-endian integer to `out`.
 pub fun WriteU24Le(out: List[U8], v: U32) {
 	let n = v as U64
-	out.Push((n & 0xFF as U64) as U8)
-	out.Push((n >> 8 as U64 & 0xFF as U64) as U8)
-	out.Push((n >> 16 as U64 & 0xFF as U64) as U8)
+	out.Push((n & (0xFF as U64)) as U8)
+	out.Push(((n >> (8 as U64)) & (0xFF as U64)) as U8)
+	out.Push(((n >> (16 as U64)) & (0xFF as U64)) as U8)
 }
 
 /// Appends a 32-bit unsigned little-endian integer to `out`.
 pub fun WriteU32Le(out: List[U8], v: U32) {
 	let n = v as U64
-	out.Push((n & 0xFF as U64) as U8)
-	out.Push((n >> 8 as U64 & 0xFF as U64) as U8)
-	out.Push((n >> 16 as U64 & 0xFF as U64) as U8)
-	out.Push((n >> 24 as U64 & 0xFF as U64) as U8)
+	out.Push((n & (0xFF as U64)) as U8)
+	out.Push(((n >> (8 as U64)) & (0xFF as U64)) as U8)
+	out.Push(((n >> (16 as U64)) & (0xFF as U64)) as U8)
+	out.Push(((n >> (24 as U64)) & (0xFF as U64)) as U8)
 }
 
 /// Appends a 64-bit unsigned little-endian integer to `out`.
 pub fun WriteU64Le(out: List[U8], v: U64) {
 	var sh: I64 = 0
 	for sh < 64 {
-		out.Push((v >> sh as U64 & 0xFF as U64) as U8)
+		out.Push(((v >> (sh as U64)) & (0xFF as U64)) as U8)
 		sh += 8
 	}
 }
@@ -476,7 +524,7 @@ pub fun ReadU16Le(buf: List[U8], pos: I64) -> U16 ! MysqlError {
 	if pos < 0 || pos + 2 > buf.Len() {
 		return .Err(MysqlError.New(.Protocol, "mysql: wire: unexpected EOF reading U16"))
 	}
-	let v = buf[pos] as U64 | buf[pos + 1] as U64 << 8 as U64
+	let v = (buf[pos] as U64) | ((buf[pos + 1] as U64) << (8 as U64))
 	.Ok(v as U16)
 }
 
@@ -485,7 +533,7 @@ pub fun ReadU24Le(buf: List[U8], pos: I64) -> U32 ! MysqlError {
 	if pos < 0 || pos + 3 > buf.Len() {
 		return .Err(MysqlError.New(.Protocol, "mysql: wire: unexpected EOF reading U24"))
 	}
-	let v = buf[pos] as U64 | buf[pos + 1] as U64 << 8 as U64 | buf[pos + 2] as U64 << 16 as U64
+	let v = (buf[pos] as U64) | ((buf[pos + 1] as U64) << (8 as U64)) | ((buf[pos + 2] as U64) << (16 as U64))
 	.Ok(v as U32)
 }
 
@@ -494,7 +542,8 @@ pub fun ReadU32Le(buf: List[U8], pos: I64) -> U32 ! MysqlError {
 	if pos < 0 || pos + 4 > buf.Len() {
 		return .Err(MysqlError.New(.Protocol, "mysql: wire: unexpected EOF reading U32"))
 	}
-	let v = buf[pos] as U64 | buf[pos + 1] as U64 << 8 as U64 | buf[pos + 2] as U64 << 16 as U64 | buf[pos + 3] as U64 << 24 as U64
+	let v = (buf[pos] as U64) | ((buf[pos + 1] as U64) << (8 as U64)) |
+		((buf[pos + 2] as U64) << (16 as U64)) | ((buf[pos + 3] as U64) << (24 as U64))
 	.Ok(v as U32)
 }
 
@@ -506,7 +555,7 @@ pub fun ReadU64Le(buf: List[U8], pos: I64) -> U64 ! MysqlError {
 	var v: U64 = 0 as U64
 	var i: I64 = 0
 	for i < 8 {
-		v = v | buf[pos + i] as U64 << (i * 8) as U64
+		v = v | ((buf[pos + i] as U64) << ((i * 8) as U64))
 		i += 1
 	}
 	.Ok(v)
