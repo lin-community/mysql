@@ -1,0 +1,89 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Test
+fun TestMysqlUnalignedAndBoundaryLengths(t: ^testing.Test) {
+	// Test unaligned offsets 0/1/7/8/15/16/17 for U16/U24/U32/U64/LenEnc/NulString/Packet.
+	for pad in [0, 1, 7, 8, 15, 16, 17] {
+		let buf: List[U8] = []
+		for _ in 0..pad {
+			buf.Push(0xAAu8)
+		}
+		let start = buf.Len()
+		WriteU16Le(buf, 0xBEEFu16)
+		WriteU24Le(buf, 0x123456u32)
+		WriteU32Le(buf, 0xCAFEBABEu32)
+		WriteU64Le(buf, 0x0123456789ABCDEFu64)
+		WriteLenEncInt(buf, 250u64)
+		WriteLenEncInt(buf, 65535u64)
+		WriteLenEncInt(buf, 16777215u64)
+		WriteLenEncInt(buf, 16777216u64)
+		WriteLenEncString(buf, "")
+		WriteLenEncString(buf, "x")
+		WriteLenEncString(buf, "0123456789abcdefX")
+		WriteNulString(buf, "nul-at-pad-" + FormatI64(pad))
+
+		var p = start
+		t.Equal((ReadU16Le(buf, p).Ok() ?? 0u16) as I64, 0xBEEF)
+		p += 2
+		t.Equal((ReadU24Le(buf, p).Ok() ?? 0u32) as I64, 0x123456)
+		p += 3
+		t.Equal((ReadU32Le(buf, p).Ok() ?? 0u32) as I64, 0xCAFEBABE)
+		p += 4
+		t.Equal(ReadU64Le(buf, p).Ok() ?? 0u64, 0x0123456789ABCDEFu64)
+		p += 8
+
+		let l0 = ReadLenEncInt(buf, p).Ok() ?? .(0u64, 0)
+		t.Equal(l0.0, 250u64)
+		p = l0.1
+		let l1 = ReadLenEncInt(buf, p).Ok() ?? .(0u64, 0)
+		t.Equal(l1.0, 65535u64)
+		p = l1.1
+		let l2 = ReadLenEncInt(buf, p).Ok() ?? .(0u64, 0)
+		t.Equal(l2.0, 16777215u64)
+		p = l2.1
+		let l3 = ReadLenEncInt(buf, p).Ok() ?? .(0u64, 0)
+		t.Equal(l3.0, 16777216u64)
+		p = l3.1
+
+		let s0 = ReadLenEncString(buf, p).Ok() ?? .("bad", 0)
+		t.Equal(s0.0, "")
+		p = s0.1
+		let s1 = ReadLenEncString(buf, p).Ok() ?? .("", 0)
+		t.Equal(s1.0, "x")
+		p = s1.1
+		let s2 = ReadLenEncString(buf, p).Ok() ?? .("", 0)
+		t.Equal(s2.0, "0123456789abcdefX")
+		p = s2.1
+		let ns = ReadNulString(buf, p).Ok() ?? .("", 0)
+		t.Equal(ns.0, "nul-at-pad-" + FormatI64(pad))
+	}
+
+	// Truncation and negative offset rejection (overflow-safe subtraction bounds).
+	let tiny: List[U8] = [1u8, 2u8, 3u8]
+	t.Assert(ReadU16Le(tiny, -1).IsErr())
+	t.Assert(ReadU16Le(tiny, 2).IsErr())
+	t.Assert(ReadU24Le(tiny, 1).IsErr())
+	t.Assert(ReadU32Le(tiny, 0).IsErr())
+	t.Assert(ReadU64Le(tiny, 0).IsErr())
+	t.Assert(ReadLenEncString([5u8, b'a', b'b'], 0).IsErr())
+	t.Assert(DecodeSinglePacket(tiny, 0).IsErr())
+	t.Assert(DecodeSinglePacket([5u8, 0u8, 0u8, 0u8, b'a'], 0).IsErr())
+
+	// Multi-frame exact-multiple packet reassembly still works alongside single-frame fast path.
+	let exact: List[U8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+	let framed = EncodePacketWithMaxChunk(exact, 0u8, 4)
+	let dec = DecodePacketPayloadWithMaxChunk(framed, 0, 4).Ok() ?? .([], 0u8, 0)
+	t.Equal(dec.0.Len(), 8)
+	t.Equal(dec.1 as I64, 2)
+	t.Equal(dec.2, framed.Len())
+
+	// ParseI64Bytes / ParseU64Bytes / ParseF64Bytes edge cases match string parsers.
+	t.Assert(ParseI64Bytes(StringToBytes("-9223372036854775808"), 0, 20) == .Some(-9223372036854775807 - 1))
+	t.Assert(ParseI64Bytes(StringToBytes("9223372036854775808"), 0, 19) == .None)
+	t.Assert(ParseU64Bytes(StringToBytes("18446744073709551615"), 0, 20) == .Some(18446744073709551615u64))
+	t.Assert(ParseU64Bytes(StringToBytes("18446744073709551616"), 0, 20) == .None)
+	t.Assert(ParseF64Bytes(StringToBytes(" -1.25e2 "), 0, 9) == .Some(-125.0))
+	t.Assert(ParseF64Bytes(StringToBytes("not-a-float"), 0, 11) == .None)
+}

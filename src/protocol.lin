@@ -198,10 +198,11 @@ fun IsBinaryColumn(col: ColumnDefinition41) -> Bool {
 
 /// Decodes a MySQL text-protocol `ResultsetRow` packet according to column metadata.
 pub fun DecodeTextRow(payload: List[U8], columns: List[ColumnDefinition41]) -> List[MysqlValue] ! MysqlError {
-	let vals: List[MysqlValue] = []
+	let numCols = columns.Len()
+	let vals: List[MysqlValue] = List[MysqlValue].WithCapacity(numCols)
 	var pos: I64 = 0
 	var i: I64 = 0
-	for i < columns.Len() {
+	for i < numCols {
 		if pos >= payload.Len() {
 			return .Err(MysqlError.New(.Protocol, "mysql: text row: unexpected end of row payload"))
 		}
@@ -211,37 +212,52 @@ pub fun DecodeTextRow(payload: List[U8], columns: List[ColumnDefinition41]) -> L
 			i += 1
 			continue
 		}
-		let rawRes = try ReadLenEncBytes(payload, pos)
-		let raw = rawRes.0
-		pos = rawRes.1
+		let rawRes = try ReadLenEncRange(payload, pos)
+		let start = rawRes.0
+		let end = rawRes.1
+		pos = rawRes.2
 		let col = columns[i]
 		let isUnsigned = (col.flags & COL_FLAG_UNSIGNED) != 0 as U16
 		let ct = col.columnType
 
 		if ct == MYSQL_TYPE_TINY || ct == MYSQL_TYPE_SHORT || ct == MYSQL_TYPE_INT24 ||
 				ct == MYSQL_TYPE_LONG || ct == MYSQL_TYPE_LONGLONG || ct == MYSQL_TYPE_YEAR {
-			let s = BytesToString(raw)
 			if isUnsigned {
-				match ParseU64String(s) {
+				match ParseU64Bytes(payload, start, end) {
 					.Some(u) => vals.Push(MysqlValue.Uint(u))
-					.None => vals.Push(MysqlValue.Text(s))
+					.None => vals.Push(MysqlValue.Text(if end == start {
+						""
+					} else {
+						String.FromBytes(payload[start..end])
+					}))
 				}
 			} else {
-				match ParseI64String(s) {
+				match ParseI64Bytes(payload, start, end) {
 					.Some(v) => vals.Push(MysqlValue.Int(v))
-					.None => vals.Push(MysqlValue.Text(s))
+					.None => vals.Push(MysqlValue.Text(if end == start {
+						""
+					} else {
+						String.FromBytes(payload[start..end])
+					}))
 				}
 			}
 		} else if ct == MYSQL_TYPE_FLOAT || ct == MYSQL_TYPE_DOUBLE {
-			let s = BytesToString(raw)
-			match ParseF64String(s) {
+			match ParseF64Bytes(payload, start, end) {
 				.Some(f) => vals.Push(MysqlValue.Float(f))
-				.None => vals.Push(MysqlValue.Text(s))
+				.None => vals.Push(MysqlValue.Text(if end == start {
+					""
+				} else {
+					String.FromBytes(payload[start..end])
+				}))
 			}
 		} else if IsBinaryColumn(col) {
-			vals.Push(MysqlValue.Bytes(raw))
+			vals.Push(MysqlValue.Bytes(SliceBytes(payload, start, end)))
 		} else {
-			vals.Push(MysqlValue.Text(BytesToString(raw)))
+			vals.Push(MysqlValue.Text(if end == start {
+				""
+			} else {
+				String.FromBytes(payload[start..end])
+			}))
 		}
 		i += 1
 	}
@@ -254,7 +270,7 @@ fun DecodeBinaryTemporalDate(payload: List[U8], pos: I64, isDateTime: Bool) -> s
 	}
 	let len = payload[pos] as I64
 	let p = pos + 1
-	if p + len > payload.Len() {
+	if payload.Len() - p < len {
 		return .Err(MysqlError.New(.Protocol, "mysql: binary row: truncated temporal bytes"))
 	}
 	if len == 0 {
@@ -299,7 +315,7 @@ fun DecodeBinaryTime(payload: List[U8], pos: I64) -> struct(String, I64) ! Mysql
 	}
 	let len = payload[pos] as I64
 	let p = pos + 1
-	if p + len > payload.Len() {
+	if payload.Len() - p < len {
 		return .Err(MysqlError.New(.Protocol, "mysql: binary row: truncated TIME bytes"))
 	}
 	if len == 0 {
@@ -336,7 +352,7 @@ pub fun DecodeBinaryRow(payload: List[U8], columns: List[ColumnDefinition41]) ->
 		return .Err(MysqlError.New(.Protocol, "mysql: binary row: truncated NULL bitmap"))
 	}
 	var pos = 1 + nullBitmapLen
-	let vals: List[MysqlValue] = []
+	let vals: List[MysqlValue] = List[MysqlValue].WithCapacity(numCols)
 
 	var i: I64 = 0
 	for i < numCols {
@@ -419,13 +435,18 @@ pub fun DecodeBinaryRow(payload: List[U8], columns: List[ColumnDefinition41]) ->
 			vals.Push(MysqlValue.Text(tRes.0))
 			pos = tRes.1
 		} else {
-			let rawRes = try ReadLenEncBytes(payload, pos)
-			let raw = rawRes.0
-			pos = rawRes.1
+			let rawRes = try ReadLenEncRange(payload, pos)
+			let start = rawRes.0
+			let end = rawRes.1
+			pos = rawRes.2
 			if IsBinaryColumn(col) {
-				vals.Push(MysqlValue.Bytes(raw))
+				vals.Push(MysqlValue.Bytes(SliceBytes(payload, start, end)))
 			} else {
-				vals.Push(MysqlValue.Text(BytesToString(raw)))
+				vals.Push(MysqlValue.Text(if end == start {
+					""
+				} else {
+					String.FromBytes(payload[start..end])
+				}))
 			}
 		}
 		i += 1

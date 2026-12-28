@@ -2,36 +2,36 @@ import std.encoding
 
 /// Encodes a `COM_STMT_EXECUTE` (`0x17`) binary protocol command payload with typed parameters.
 pub fun EncodeComStmtExecute(stmtId: U32, params: List[MysqlValue]) -> List[U8] {
-	let out: List[U8] = [COM_STMT_EXECUTE]
+	let numParams = params.Len()
+	let bitmapLen = if numParams == 0 {
+		0
+	} else {
+		(numParams + 7) / 8
+	}
+	let out: List[U8] = List[U8].WithCapacity(10 + bitmapLen + 1 + numParams * 10)
+	out.Push(COM_STMT_EXECUTE)
 	WriteU32Le(out, stmtId)
 	out.Push(0 as U8) // flags: CURSOR_TYPE_NO_CURSOR
 	WriteU32Le(out, 1 as U32) // iteration_count = 1
 
-	let numParams = params.Len()
 	if numParams == 0 {
 		return out
 	}
 
-	// Null bitmap: (numParams + 7) / 8 bytes (0-bit offset for execute request).
-	let bitmapLen = (numParams + 7) / 8
-	let bitmap: List[U8] = []
+	// Null bitmap: (numParams + 7) / 8 bytes (0-bit offset for execute request), written directly into `out`.
+	let bitmapStart = out.Len()
 	var i: I64 = 0
 	for i < bitmapLen {
-		bitmap.Push(0 as U8)
+		out.Push(0 as U8)
 		i += 1
 	}
 	i = 0
 	for i < numParams {
 		if params[i].IsNull() {
-			let byteIdx = i / 8
+			let idx = bitmapStart + i / 8
 			let bitMask = (1 << (i % 8)) as U8
-			bitmap.Set(byteIdx, bitmap[byteIdx] | bitMask)
+			out.Set(idx, out[idx] | bitMask)
 		}
-		i += 1
-	}
-	i = 0
-	for i < bitmapLen {
-		out.Push(bitmap[i])
 		i += 1
 	}
 
