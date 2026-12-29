@@ -196,6 +196,15 @@ pub fun DecodePacketPayloadWithMaxChunk(
 	for {
 		let res = try DecodeSinglePacket(buf, curPos)
 		let frame = res.0
+		let expectedSeq = (lastSeq as I64 + 1 & 0xFF) as U8
+		if frame.sequenceId != expectedSeq {
+			return .Err(MysqlError.New(.Protocol, "mysql: packet: out-of-order multi-packet sequence: expected " +
+				FormatI64(expectedSeq as I64) + ", got " + FormatI64(frame.sequenceId as I64)))
+		}
+		if full.Len() + frame.payload.Len() > DEFAULT_MAX_PAYLOAD_BYTES {
+			return .Err(MysqlError.New(.LimitExceeded, "mysql: packet: multi-packet payload exceeds maximum size of " +
+				FormatI64(DEFAULT_MAX_PAYLOAD_BYTES) + " bytes"))
+		}
 		curPos = res.1
 		lastSeq = frame.sequenceId
 		full.AppendAll(frame.payload)

@@ -1,0 +1,329 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import core.atomic
+import smart_socket
+import std.io
+import std.net
+import std.strings
+import std.sync
+import std.testing
+import std.time
+
+@Test
+fun TestMysqlLoopbackBadAuthSwitchAndNulGuardRejection(t: ^testing.Test) {
+	// 1. NUL byte in username or database rejected before sending HandshakeResponse41.
+	let listenerNul = t.AssertOk(net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)))
+	let portNul = listenerNul.Port() as I64
+	let nulDone = Channel[Bool].New(1)
+	_ = spawn {
+		var l = listenerNul
+		for _ in 0..2 {
+			if let .Ok(s0) = l.Accept() {
+				var s = s0
+				s.Close()
+			}
+		}
+		l.Close()
+		_ = nulDone <- true
+	}
+	match MysqlConn.Connect(MysqlConfig.New("127.0.0.1", portNul, "root\0evil", "pw", "app")) {
+		.Ok(c) => {
+			var cc = c
+			cc.Close()
+			t.Fail("expected NUL username to fail")
+		}
+		.Err(e) => t.Equal(e.kind, MysqlErrorKind.InvalidConfig)
+	}
+	match MysqlConn.Connect(MysqlConfig.New("127.0.0.1", portNul, "root", "pw", "app\0evil")) {
+		.Ok(c) => {
+			var cc = c
+			cc.Close()
+			t.Fail("expected NUL database to fail")
+		}
+		.Err(e) => t.Equal(e.kind, MysqlErrorKind.InvalidConfig)
+	}
+	_ = nulDone.RecvTimeoutMs(5000)
+
+	// 2. Unknown auth switch plugin and plaintext mysql_clear_password switch MUST fail closed.
+	let badPlugins = ["unknown_plugin_xyz", AUTH_PLUGIN_CLEAR, ""]
+	for badPlugin in badPlugins {
+		let listener = t.AssertOk(net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)))
+		let port = listener.Port() as I64
+		let pluginCopy = badPlugin
+		let done = Channel[Bool].New(1)
+		_ = spawn {
+			var l = listener
+			if let .Ok(s0) = l.Accept() {
+				var s = s0
+				s.SetReadTimeout(time.Duration.FromMillis(5000))
+				s.SetWriteTimeout(time.Duration.FromMillis(5000))
+				MockSendPacket(s, BuildMockInitialHandshakeV10Payload(), 0u8)
+				_ = MockReadOnePacket(s)
+				let sw: List[U8] = [0xFEu8]
+				WriteNulString(sw, pluginCopy)
+				sw.AppendAll(StringToBytes("12345678901234567890"))
+				sw.Push(0u8)
+				MockSendPacket(s, sw, 2u8)
+				time.SleepMillis(20)
+				s.Close()
+			}
+			l.Close()
+			_ = done <- true
+		}
+		let cfg = MysqlConfig.New("127.0.0.1", port, "tester", "secret", "testdb")
+		match MysqlConn.Connect(cfg) {
+			.Ok(c) => {
+				var cc = c
+				cc.Close()
+				t.Fail("expected bad AuthSwitchRequest '" + pluginCopy + "' to fail")
+			}
+			.Err(e) => t.Assert(e.kind == .Unsupported || e.kind == .Auth, "unexpected err kind for " + pluginCopy)
+		}
+		_ = done.RecvTimeoutMs(5000)
+	}
+}
+
+@Test
+fun TestMysqlLoopbackSequenceMismatchAndForgedColCountFailClosed(t: ^testing.Test) {
+	// 1. Sequence-ID mismatch during query response MUST fail closed AND mark connection closed.
+	let listener = t.AssertOk(net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)))
+	let port = listener.Port() as I64
+	let done = Channel[Bool].New(1)
+	_ = spawn {
+		var l = listener
+		if let .Ok(s0) = l.Accept() {
+			var s = s0
+			s.SetReadTimeout(time.Duration.FromMillis(5000))
+			s.SetWriteTimeout(time.Duration.FromMillis(5000))
+			MockSendPacket(s, BuildMockInitialHandshakeV10Payload(), 0u8)
+			_ = MockReadOnePacket(s)
+			MockSendPacket(s, BuildMockOkPayload(0u64, 0u64), 2u8)
+			// Receive COM_QUERY (seq 0), reply with WRONG seq 9 (expected 1)!
+			_ = MockReadOnePacket(s)
+			MockSendPacket(s, BuildMockOkPayload(0u64, 0u64), 9u8)
+			time.SleepMillis(20)
+			s.Close()
+		}
+		l.Close()
+		_ = done <- true
+	}
+	var conn = t.AssertOk(MysqlConn.Connect(MysqlConfig.New("127.0.0.1", port, "root", "", "testdb")))
+	match conn.Query("SELECT 1") {
+		.Ok(_) => t.Fail("expected sequence mismatch error")
+		.Err(e) => t.Equal(e.kind, MysqlErrorKind.Protocol)
+	}
+	t.Assert(conn.IsClosed(), "connection must close on sequence mismatch")
+	match conn.Ping() {
+		.Ok(_) => t.Fail("ping on closed conn must fail")
+		.Err(e) => t.Equal(e.kind, MysqlErrorKind.Closed)
+	}
+	_ = done.RecvTimeoutMs(5000)
+
+	// 2. Forged 64-bit column count (1,000,000 columns) MUST fail closed immediately without looping.
+	let l2 = t.AssertOk(net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)))
+	let port2 = l2.Port() as I64
+	let done2 = Channel[Bool].New(1)
+	_ = spawn {
+		var l = l2
+		if let .Ok(s0) = l.Accept() {
+			var s = s0
+			s.SetReadTimeout(time.Duration.FromMillis(5000))
+			s.SetWriteTimeout(time.Duration.FromMillis(5000))
+			MockSendPacket(s, BuildMockInitialHandshakeV10Payload(), 0u8)
+			_ = MockReadOnePacket(s)
+			MockSendPacket(s, BuildMockOkPayload(0u64, 0u64), 2u8)
+			_ = MockReadOnePacket(s)
+			let forgedColCount: List[U8] = []
+			WriteLenEncInt(forgedColCount, 1000000u64)
+			MockSendPacket(s, forgedColCount, 1u8)
+			time.SleepMillis(20)
+			s.Close()
+		}
+		l.Close()
+		_ = done2 <- true
+	}
+	var conn2 = t.AssertOk(MysqlConn.Connect(MysqlConfig.New("127.0.0.1", port2, "root", "", "testdb")))
+	defer {
+		conn2.Close()
+	}
+	match conn2.Query("SELECT 1") {
+		.Ok(_) => t.Fail("expected forged column count to fail closed")
+		.Err(e) => t.Equal(e.kind, MysqlErrorKind.Protocol)
+	}
+	_ = done2.RecvTimeoutMs(5000)
+}
+
+@Test
+fun TestMysqlLoopbackVectored96KiBRoundTrip(t: ^testing.Test) {
+	// Verify >= 64 KiB (96 KiB) WriteVectoredPair round-trip on both smart-socket and MysqlConn.Query!
+	let payloadLen: I64 = 98_304
+	let sql = "SELECT '" + "0123456789abcdef".Repeat(payloadLen / 16) + "'"
+	let listener = t.AssertOk(net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)))
+	let port = listener.Port() as I64
+	let gotSqlCh = Channel[String].New(1)
+	_ = spawn {
+		var l = listener
+		if let .Ok(s0) = l.Accept() {
+			var s = s0
+			s.SetReadTimeout(time.Duration.FromMillis(5000))
+			s.SetWriteTimeout(time.Duration.FromMillis(5000))
+			MockSendPacket(s, BuildMockInitialHandshakeV10Payload(), 0u8)
+			_ = MockReadOnePacket(s)
+			MockSendPacket(s, BuildMockOkPayload(0u64, 0u64), 2u8)
+			if let .Ok(qPkt) = MockReadOnePacket(s) {
+				if qPkt.Len() > 1 && qPkt[0] == COM_QUERY {
+					let rxSql = String.FromBytes(qPkt[1..qPkt.Len()])
+					_ = gotSqlCh <- rxSql
+					// Echo back the 96 KiB query payload in a single text row!
+					MockSendPacket(s, [1u8], 1u8)
+					MockSendPacket(s, BuildMockColumnDefPayload("echo", MYSQL_TYPE_VAR_STRING), 2u8)
+					MockSendPacket(s, BuildMockTextRowPayload([rxSql]), 3u8)
+					let eof = BuildMockOkPayload(0u64, 0u64)
+					eof.Set(0, 0xFEu8)
+					MockSendPacket(s, eof, 4u8)
+				}
+			}
+			_ = MockReadOnePacket(s)
+			s.Close()
+		}
+		l.Close()
+	}
+
+	var conn = t.AssertOk(MysqlConn.Connect(MysqlConfig.New("127.0.0.1", port, "root", "", "testdb")))
+	let res = t.AssertOk(conn.Query(sql))
+	t.Equal(res.rows.Len(), 1)
+	let echoed = t.AssertOk(res.rows[0].GetString(0))
+	t.Equal(echoed.Len(), sql.Len(), "96 KiB MySQL vectored query round-trip length mismatch")
+	t.Assert(echoed == sql, "96 KiB MySQL vectored query content mismatch")
+	conn.Close()
+	match gotSqlCh.RecvTimeoutMs(5000) {
+		.Ok(rx) => t.Equal(rx.Len(), sql.Len())
+		_ => t.Fail("server did not receive 96 KiB COM_QUERY")
+	}
+}
+
+@Test
+fun TestMysqlConcurrent8CoroutinePoolAndBufferPoolRaceStress(t: ^testing.Test) {
+	let listener = t.AssertOk(net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)))
+	let port = listener.Port() as I64
+	let stopFlag = box atomic.Bool.New(false)
+	let served = box atomic.I64.New(0)
+	let srvWg = sync.WaitGroup.New()
+	srvWg.Add(1)
+	_ = spawn {
+		var l = listener
+		for !(*stopFlag).Load() {
+			match l.Accept() {
+				.Ok(s0) => {
+					srvWg.Add(1)
+					_ = spawn {
+						var s = s0
+						s.SetReadTimeout(time.Duration.FromMillis(5000))
+						s.SetWriteTimeout(time.Duration.FromMillis(5000))
+						MockSendPacket(s, BuildMockInitialHandshakeV10Payload(), 0u8)
+						if let .Ok(_) = MockReadOnePacket(s) {
+							MockSendPacket(s, BuildMockOkPayload(0u64, 0u64), 2u8)
+							for {
+								match MockReadOnePacket(s) {
+									.Ok(pkt) => {
+										if pkt.Len() == 0 || pkt[0] == COM_QUIT {
+											break
+										}
+										if pkt[0] == COM_PING {
+											MockSendPacket(s, BuildMockOkPayload(0u64, 0u64), 1u8)
+										} else if pkt[0] == COM_QUERY {
+											let q = if pkt.Len() > 1 {
+												String.FromBytes(pkt[1..pkt.Len()])
+											} else {
+												""
+											}
+											_ = (*served).FetchAdd(1)
+											MockSendPacket(s, [1u8], 1u8)
+											MockSendPacket(
+												s,
+												BuildMockColumnDefPayload("echo", MYSQL_TYPE_VAR_STRING),
+												2u8,
+											)
+											MockSendPacket(s, BuildMockTextRowPayload([q]), 3u8)
+											let eof = BuildMockOkPayload(0u64, 0u64)
+											eof.Set(0, 0xFEu8)
+											MockSendPacket(s, eof, 4u8)
+										}
+									}
+									.Err(_) => break
+								}
+							}
+						}
+						s.Close()
+						srvWg.Done()
+					}
+				}
+				.Err(_) => break
+			}
+		}
+		l.Close()
+		srvWg.Done()
+	}
+
+	let cfg = MysqlConfig.New("127.0.0.1", port, "root", "", "stress")
+	var pool = MysqlPool.NewWithLimits(cfg, 4, 4)
+	let pktPool = MySqlPacketBufferPool.New(16, 65_536)
+
+	let workers: List[Task[I64]] = []
+	for w in 0..8 {
+		let wid = w
+		let p = pool
+		let pp = pktPool
+		workers.Push(spawn {
+			var localPool = p
+			var okCount: I64 = 0
+			for iter in 0..12 {
+				let sql = "SELECT '" + ("m" + wid.ToString() + "_" + iter.ToString() + "_").Repeat(16) + "'"
+				let buf = pp.Acquire(256)
+				buf.AppendSlice(sql.Bytes())
+				pp.Release(buf)
+				var attempts: I64 = 0
+				for attempts < 50 {
+					match localPool.Query(sql) {
+						.Ok(res) => {
+							if res.rows.Len() == 1 {
+								if let .Ok(got) = res.rows[0].GetString(0) {
+									if got == sql {
+										okCount += 1
+									}
+								}
+							}
+							break
+						}
+						.Err(e) => {
+							if e.kind == .LimitExceeded || e.message.Contains("exhausted") {
+								attempts += 1
+								time.SleepMillis(1)
+								continue
+							}
+							break
+						}
+					}
+				}
+			}
+			okCount
+		})
+	}
+
+	var totalOk: I64 = 0
+	for tk in workers {
+		totalOk += tk.Join()
+	}
+	pool.Close()
+	(*stopFlag).Store(true)
+	if let .Ok(w0) = net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port as U16)) {
+		var wake = w0
+		wake.Close()
+	}
+	srvWg.Wait()
+
+	t.Equal(totalOk, 96, "all 8x12 concurrent MySQL pool queries must succeed")
+	t.Assert((*served).Load() >= 96, "server served all 96 queries")
+	let stats = pktPool.Stats()
+	t.Equal(stats.0 + stats.1, 96, "MySqlPacketBufferPool accounted all 96 Acquire calls")
+}

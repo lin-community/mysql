@@ -1,4 +1,4 @@
-@file:When(BuildTarget.IS_TEST)
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
 
 import std.net
 import std.testing

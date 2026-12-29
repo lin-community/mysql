@@ -27,6 +27,9 @@ def MysqlConn {
 			return .Err(MysqlError.New(.Unsupported, "mysql: LOCAL INFILE is not supported"))
 		}
 		let colCountRes = try ReadLenEncInt(pkt, 0)
+		if colCountRes.0 == 0u64 || colCountRes.0 > 65535u64 {
+			return .Err(MysqlError.New(.Protocol, "mysql: invalid result column count"))
+		}
 		let colCount = colCountRes.0 as I64
 		let columns: List[ColumnDefinition41] = []
 		var i: I64 = 0

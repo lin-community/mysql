@@ -78,6 +78,7 @@ fun TestMysqlValueAndResultConversions(t: ^testing.Test) {
 	t.Equal(ioConnErr.kind, db.DbErrorKind.Connect, "MysqlErrorKind.Io connect maps to Connect")
 }
 
+@When(BuildTarget.HAS_NET)
 @Test
 fun TestOpenDatabaseConfigValidation(t: ^testing.Test) {
 	match OpenDatabase("not-a-dsn", 4, 2) {

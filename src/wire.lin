@@ -211,6 +211,17 @@ fun AsciiLower(s: String) -> String {
 	sb.Build()
 }
 
+fun HasNulByte(s: String) -> Bool {
+	var i: I64 = 0
+	for i < s.Len() {
+		if s.ByteAt(i) == 0u8 {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
 /// Compares two ASCII strings case-insensitively without allocating.
 pub fun AsciiEqualFold(a: String, b: String) -> Bool {
 	if a.Len() != b.Len() {

@@ -87,3 +87,150 @@ fun TestMysqlUnalignedAndBoundaryLengths(t: ^testing.Test) {
 	t.Assert(ParseF64Bytes(StringToBytes(" -1.25e2 "), 0, 9) == .Some(-125.0))
 	t.Assert(ParseF64Bytes(StringToBytes("not-a-float"), 0, 11) == .None)
 }
+
+@Test
+fun TestMysqlAuthScrambleGoldenVectorsAndSwitchRejections(t: ^testing.Test) {
+	// 1. Empty password MUST produce a 0-byte scramble for both plugins.
+	let nonce20 = StringToBytes("12345678901234567890")
+	t.Equal(ScrambleNativePassword("", nonce20).Len(), 0, "native empty password -> 0B")
+	t.Equal(ScrambleCachingSha2("", nonce20).Len(), 0, "caching_sha2 empty password -> 0B")
+
+	// 2. mysql_native_password golden vector: SHA1(pw) XOR SHA1(nonce || SHA1(SHA1(pw))).
+	//    Known FIPS 180-4 SHA-1("password") = 5baa61e4c9b93f3f0682250b6cf8331b7ee68fd8.
+	t.Equal(Sha1Hex("password"), "5baa61e4c9b93f3f0682250b6cf8331b7ee68fd8", "SHA-1 golden vector")
+	let nativeGot = ScrambleNativePassword("password", nonce20)
+	t.Equal(nativeGot.Len(), 20)
+	let s1 = Sha1String("password")
+	let s2 = Sha1Bytes(s1)
+	let s3 = Sha1Bytes(ConcatBytes(nonce20, s2))
+	for i in 0..20 {
+		t.Equal(nativeGot[i], s1[i] ^ s3[i], "native scramble byte mismatch")
+	}
+
+	// 3. caching_sha2_password golden vector: SHA256(pw) XOR SHA256(SHA256(SHA256(pw)) || nonce)
+	//    for both <=20B stack fast-path and >20B heap path.
+	let shaGot20 = ScrambleCachingSha2("password", nonce20)
+	t.Equal(shaGot20.Len(), 32)
+	let c1 = Sha256RawBytes(StringToBytes("password"))
+	let c2 = Sha256RawBytes(c1)
+	let c3 = Sha256RawBytes(ConcatBytes(c2, nonce20))
+	for i in 0..32 {
+		t.Equal(shaGot20[i], c1[i] ^ c3[i], "caching_sha2 20B scramble byte mismatch")
+	}
+
+	let nonce24 = StringToBytes("123456789012345678901234")
+	let shaGot24 = ScrambleCachingSha2("password", nonce24)
+	t.Equal(shaGot24.Len(), 32)
+	let c3Long = Sha256RawBytes(ConcatBytes(c2, nonce24))
+	for i in 0..32 {
+		t.Equal(shaGot24[i], c1[i] ^ c3Long[i], "caching_sha2 24B scramble byte mismatch")
+	}
+
+	// 4. ParseAuthSwitchRequest boundary & malformed rejections.
+	t.Assert(ParseAuthSwitchRequest([]).IsErr(), "empty AuthSwitchRequest must fail")
+	t.Assert(ParseAuthSwitchRequest([0x00u8, b'a', 0u8]).IsErr(), "non-0xFE AuthSwitchRequest must fail")
+	let unterminatedSw: List[U8] = [0xFEu8, b'b', b'a', b'd']
+	t.Assert(ParseAuthSwitchRequest(unterminatedSw).IsErr(), "unterminated plugin name must fail")
+	let okSwWire: List[U8] = [0xFEu8]
+	WriteNulString(okSwWire, AUTH_PLUGIN_NATIVE)
+	okSwWire.AppendAll(nonce20)
+	okSwWire.Push(0u8)
+	let okSw = t.AssertOk(ParseAuthSwitchRequest(okSwWire))
+	t.Equal(okSw.pluginName, AUTH_PLUGIN_NATIVE)
+	t.Equal(okSw.authPluginData.Len(), 20)
+}
+
+@Test
+fun TestMysqlLenEncExactBoundariesAndOverflowRejection(t: ^testing.Test) {
+	// Exact wire-length boundaries: 0, 250 (1B), 251..65535 (0xFC 2B), 65536..16777215 (0xFD 3B), 16777216..U64::MAX (0xFE 8B).
+	let cases: List[struct(U64, I64, U8)] = [
+		.(0u64, 1, 0x00u8),
+		.(1u64, 1, 0x01u8),
+		.(250u64, 1, 0xFAu8),
+		.(251u64, 3, 0xFCu8),
+		.(65535u64, 3, 0xFCu8),
+		.(65536u64, 4, 0xFDu8),
+		.(16777215u64, 4, 0xFDu8),
+		.(16777216u64, 9, 0xFEu8),
+		.(18446744073709551615u64, 9, 0xFEu8),
+	]
+	for c in cases {
+		let wire: List[U8] = []
+		WriteLenEncInt(wire, c.0)
+		t.Equal(wire.Len(), c.1, "lenenc_int wire length mismatch for " + FormatU64(c.0))
+		t.Equal(wire[0], c.2, "lenenc_int prefix mismatch for " + FormatU64(c.0))
+		let dec = t.AssertOk(ReadLenEncInt(wire, 0))
+		t.Equal(dec.0, c.0, "lenenc_int roundtrip mismatch")
+		t.Equal(dec.1, c.1, "lenenc_int consumed bytes mismatch")
+	}
+
+	// 0xFB (NULL marker) and 0xFF (ERR marker) MUST be rejected by ReadLenEncInt.
+	t.Assert(ReadLenEncInt([0xFBu8], 0).IsErr(), "0xFB must be rejected by ReadLenEncInt")
+	t.Assert(ReadLenEncInt([0xFFu8], 0).IsErr(), "0xFF must be rejected by ReadLenEncInt")
+
+	// 0xFB MUST decode as MysqlValue.Null in DecodeTextRow.
+	let col = ColumnDefinition41{
+		catalog: "def"
+		schema: "s"
+		table: "t"
+		orgTable: "t"
+		name: "c"
+		orgName: "c"
+		characterSet: 45u16
+		columnLength: 255u32
+		columnType: MYSQL_TYPE_VAR_STRING
+		flags: 0u16
+		decimals: 0u8
+	}
+	let nullRow = t.AssertOk(DecodeTextRow([0xFBu8], [col]))
+	t.Equal(nullRow.Len(), 1)
+	t.Assert(nullRow[0].IsNull(), "0xFB in text row must decode to NULL")
+
+	// Truncated 0xFC / 0xFD / 0xFE encodings MUST fail closed.
+	t.Assert(ReadLenEncInt([], 0).IsErr(), "empty buf")
+	t.Assert(ReadLenEncInt([0xFCu8, 0x01u8], 0).IsErr(), "truncated 0xFC")
+	t.Assert(ReadLenEncInt([0xFDu8, 0x01u8, 0x02u8], 0).IsErr(), "truncated 0xFD")
+	t.Assert(ReadLenEncInt([0xFEu8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8], 0).IsErr(), "truncated 0xFE")
+
+	// Allocation-bomb lenenc_str (> 0x7FFFFFFF) MUST fail with LimitExceeded BEFORE allocating.
+	let bombStrMaxU64: List[U8] = [
+		0xFEu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+	]
+	match ReadLenEncString(bombStrMaxU64, 0) {
+		.Ok(_) => t.Fail("expected lenenc_str U64::MAX bomb to fail")
+		.Err(e) => t.Equal(e.kind, MysqlErrorKind.LimitExceeded, "expected LimitExceeded on U64::MAX lenenc_str")
+	}
+	let bombStr2GiB: List[U8] = [
+		0xFEu8, 0x00u8, 0x00u8, 0x00u8, 0x80u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+	]
+	match ReadLenEncBytes(bombStr2GiB, 0) {
+		.Ok(_) => t.Fail("expected lenenc_bytes 2 GiB bomb to fail")
+		.Err(e) => t.Equal(e.kind, MysqlErrorKind.LimitExceeded, "expected LimitExceeded on 2 GiB lenenc_bytes")
+	}
+}
+
+@Test
+fun TestMysqlSequenceIdWrappingAndMismatchRejection(t: ^testing.Test) {
+	// Start at seq=254 with exact-multiple payload (12 bytes across chunkLimit=4 -> 3 full + 1 empty terminator = seq 254, 255, 0, 1).
+	let payload: List[U8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8]
+	let framed = EncodePacketWithMaxChunk(payload, 254u8, 4)
+	// Verify each frame header's exact wrapped sequence ID: 254, 255, 0, 1.
+	t.Equal(framed[3], 254u8)
+	t.Equal(framed[8 + 3], 255u8)
+	t.Equal(framed[16 + 3], 0u8)
+	t.Equal(framed[24 + 3], 1u8)
+
+	let reassembled = t.AssertOk(DecodePacketPayloadWithMaxChunk(framed, 0, 4))
+	t.Equal(reassembled.0.Len(), 12)
+	t.Equal(reassembled.1, 1u8, "last wrapped seq must be 1")
+	t.Equal(reassembled.2, framed.Len())
+	t.Assert(reassembled.0.AsSlice() == payload.AsSlice(), "wrapped multi-packet payload mismatch")
+
+	// Corrupt 3rd chunk's sequence ID (0 -> 2): DecodePacketPayloadWithMaxChunk MUST fail closed!
+	let tampered = SliceBytes(framed, 0, framed.Len())
+	tampered.Set(16 + 3, 2u8)
+	match DecodePacketPayloadWithMaxChunk(tampered, 0, 4) {
+		.Ok(_) => t.Fail("expected multi-packet sequence mismatch to fail closed")
+		.Err(e) => t.Equal(e.kind, MysqlErrorKind.Protocol, "sequence mismatch -> Protocol error")
+	}
+}

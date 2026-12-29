@@ -207,10 +207,14 @@ def MysqlConn {
 			let len = (hdr[0] as I64) | ((hdr[1] as I64) << 8) | ((hdr[2] as I64) << 16)
 			let gotSeq = hdr[3]
 			if gotSeq != self.nextSeq {
+				self.closed = true
+				self.stream.Close()
 				return .Err(MysqlError.New(.Protocol, "mysql: out-of-order packet sequence: expected " +
 					FormatI64(self.nextSeq as I64) + ", got " + FormatI64(gotSeq as I64)))
 			}
 			if len > boundary {
+				self.closed = true
+				self.stream.Close()
 				return .Err(MysqlError.New(
 					.LimitExceeded,
 					"mysql: invalid packet length " + FormatI64(len) + " (limit " + FormatI64(boundary) + ")",
@@ -297,6 +301,12 @@ def MysqlConn {
 	}
 
 	fun PerformHandshake(var self, cfg: MysqlConfig) -> Unit ! MysqlError {
+		if HasNulByte(cfg.user) {
+			return .Err(MysqlError.New(.InvalidConfig, "mysql: username must not contain embedded NUL bytes"))
+		}
+		if HasNulByte(cfg.database) {
+			return .Err(MysqlError.New(.InvalidConfig, "mysql: database name must not contain embedded NUL bytes"))
+		}
 		self.nextSeq = 0 as U8
 		let initRes = try self.RecvPayload()
 		let initPkt = initRes.0
@@ -503,6 +513,9 @@ def MysqlConn {
 			return .Ok(ok.statusFlags)
 		}
 		let colCountRes = try ReadLenEncInt(pkt, 0)
+		if colCountRes.0 == 0u64 || colCountRes.0 > 65535u64 {
+			return .Err(MysqlError.New(.Protocol, "mysql: invalid result column count"))
+		}
 		let colCount = colCountRes.0 as I64
 		var i: I64 = 0
 		for i < colCount {
@@ -564,6 +577,9 @@ def MysqlConn {
 		}
 		// Unexpected result set for Exec: drain columns, rows, and any additional result sets.
 		let colCountRes = try ReadLenEncInt(pkt, 0)
+		if colCountRes.0 == 0u64 || colCountRes.0 > 65535u64 {
+			return .Err(MysqlError.New(.Protocol, "mysql: invalid result column count"))
+		}
 		let colCount = colCountRes.0 as I64
 		var i: I64 = 0
 		for i < colCount {
