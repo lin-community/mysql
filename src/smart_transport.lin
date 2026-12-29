@@ -1,0 +1,584 @@
+//! Unified `smart-socket` wire/framing transport adapter for MySQL protocol v10 / 4.1+ / 8.x.
+//!
+//! Provides:
+//! - `MySqlPacketProtocol`: `smart_socket.Protocol[PacketFrame]` zero-copy 3-byte LE length +
+//!   1-byte sequence ID packet framing directly on `smart_socket.ReadBuffer`.
+//! - `DecodeMySqlPacketsZeroCopy`: zero-allocation slice callback decoder over `ReadBuffer`.
+//! - `MySqlPacketBufferPool`: bounded mutex-guarded pool of reusable packet buffers (`--race` clean).
+//! - `SharedBytes` helpers (`EncodeMySqlPacketShared`, `EncodeMySqlComQueryShared`,
+//!   `EncodeMySqlBatchShared`, `WriteMySqlShared`, `WriteMySqlPacketPooled`) for zero-copy
+//!   single-frame and batched writes.
+//! - Optional `lin-community/tls` `CustomTransport` hooks (`WrapMySqlTlsTransport`,
+//!   `BuildMySqlTlsServerAdapter`, `DialMySqlTlsCustomTransport`) for `CLIENT_SSL` TLS 1.3 sessions.
+
+@file:When(BuildTarget.HAS_NET)
+
+import core.atomic
+import smart_socket
+import std.net
+import std.time
+import tls
+
+/// Default maximum number of packet buffers retained in `MySqlPacketBufferPool`.
+pub const MYSQL_PACKET_POOL_MAX_ITEMS: I64 = 64
+
+/// Default maximum backing capacity (bytes) of any buffer retained in `MySqlPacketBufferPool`.
+pub const MYSQL_PACKET_POOL_MAX_CAP: I64 = 65_536
+
+/// Bounded pool of reusable MySQL wire packet buffers minimizing per-query heap allocations.
+pub struct MySqlPacketBufferPool {
+	buffers: Mutex[List[List[U8]]]
+	maxItems: I64
+	maxBufCap: I64
+	hits: ^atomic.I64
+	misses: ^atomic.I64
+}
+
+def MySqlPacketBufferPool {
+	/// Creates a bounded `MySqlPacketBufferPool` with explicit item and capacity ceilings.
+	pub fun New(maxItems: I64, maxBufCap: I64) -> MySqlPacketBufferPool {
+		let items = if maxItems > 0 {
+			maxItems
+		} else {
+			MYSQL_PACKET_POOL_MAX_ITEMS
+		}
+		let cap = if maxBufCap > 0 {
+			maxBufCap
+		} else {
+			MYSQL_PACKET_POOL_MAX_CAP
+		}
+		MySqlPacketBufferPool{
+			buffers: Mutex[List[List[U8]]].New(List[List[U8]].WithCapacity(items))
+			maxItems: items
+			maxBufCap: cap
+			hits: box atomic.I64.New(0)
+			misses: box atomic.I64.New(0)
+		}
+	}
+
+	/// Creates a `MySqlPacketBufferPool` with default ceilings (`64` items, `64 KiB` max capacity).
+	pub fun Default() -> MySqlPacketBufferPool {
+		MySqlPacketBufferPool.New(MYSQL_PACKET_POOL_MAX_ITEMS, MYSQL_PACKET_POOL_MAX_CAP)
+	}
+
+	/// Acquires a cleared buffer from the pool, or allocates one with `capHint` on miss.
+	pub fun Acquire(self, capHint: I64) -> List[U8] {
+		let got: ?List[U8] = self.buffers.With { list =>
+			if (*list).Len() > 0 {
+				let idx = (*list).Len() - 1
+				let b = (*list)[idx]
+				_ = (*list).Pop()
+				.Some(b)
+			} else {
+				.None
+			}
+		}
+		match got {
+			.Some(b) => {
+				b.Clear()
+				_ = (*self.hits).FetchAdd(1)
+				b
+			}
+			.None => {
+				_ = (*self.misses).FetchAdd(1)
+				let cap = if capHint > 0 { capHint } else { 1024 }
+				List[U8].WithCapacity(cap)
+			}
+		}
+	}
+
+	/// Returns `buf` to the pool if within `maxBufCap` and `maxItems` bounds.
+	pub fun Release(self, buf: List[U8]) {
+		if buf.Cap() > self.maxBufCap {
+			return
+		}
+		buf.Clear()
+		self.buffers.With { list =>
+			if (*list).Len() < self.maxItems {
+				(*list).Push(buf)
+			}
+		}
+	}
+
+	/// Returns `(hits, misses, currentlyPooled)` pool statistics.
+	pub fun Stats(self) -> struct(I64, I64, I64) {
+		let pooled = self.buffers.With(list => (*list).Len())
+		.((*self.hits).Load(), (*self.misses).Load(), pooled)
+	}
+}
+
+fun EffectiveMaxMySqlPacketBytes(maxPacketBytes: I64) -> I64 {
+	if maxPacketBytes <= 0 || maxPacketBytes > MAX_PACKET_LEN {
+		MAX_PACKET_LEN
+	} else {
+		maxPacketBytes
+	}
+}
+
+/// Builds a `smart_socket.Protocol[PacketFrame]` codec for MySQL 3-byte LE length + 1-byte
+/// sequence ID packet framing directly on `smart_socket.ReadBuffer`.
+///
+/// Validates `maxPacketBytes` before allocating any payload buffer and preserves the read cursor
+/// unchanged on incomplete half-packets.
+pub fun MySqlPacketProtocol(maxPacketBytes: I64) -> smart_socket.Protocol[PacketFrame] {
+	let maxLen = EffectiveMaxMySqlPacketBytes(maxPacketBytes)
+	smart_socket.Protocol[PacketFrame]{
+		decode: (var rb) => {
+			if rb.ReadableLen() < 4 {
+				return .Ok(.None)
+			}
+			let sl = rb.ReadableSlice()
+			let payloadLen = (sl[0] as I64) | ((sl[1] as I64) << 8) | ((sl[2] as I64) << 16)
+			let seq = sl[3]
+			if payloadLen > maxLen {
+				return .Err(smart_socket.SocketError.New(
+					.LimitExceeded,
+					"mysql: packet length " + payloadLen.ToString() + " exceeds maxPacketBytes " + maxLen.ToString(),
+				))
+			}
+			let totalLen = 4 + payloadLen
+			if rb.ReadableLen() < totalLen {
+				return .Ok(.None)
+			}
+			let payload = List[U8].WithCapacity(payloadLen)
+			if payloadLen > 0 {
+				payload.AppendSlice(sl[4..totalLen])
+			}
+			rb.Consume(totalLen)
+			.Ok(.Some(PacketFrame{ sequenceId: seq; payload: payload }))
+		}
+		encode: (pkt, var out) => {
+			let payloadLen = pkt.payload.Len()
+			if payloadLen > maxLen {
+				return .Err(smart_socket.SocketError.New(
+					.LimitExceeded,
+					"mysql: packet payload length " + payloadLen.ToString() +
+						" exceeds maxPacketBytes " + maxLen.ToString(),
+				))
+			}
+			out.Reserve(4 + payloadLen)
+			WriteU24Le(out, payloadLen as U32)
+			out.Push(pkt.sequenceId)
+			if payloadLen > 0 {
+				out.AppendSlice(pkt.payload.AsSlice())
+			}
+			.Ok(.())
+		}
+	}
+}
+
+/// Decodes all complete MySQL wire packets currently buffered in `rb` with zero heap allocation.
+///
+/// Invokes `onPacket(sequenceId, payloadSlice)` with a read-only zero-copy slice into `rb`
+/// before advancing the read cursor. Returns the number of packets decoded.
+pub fun DecodeMySqlPacketsZeroCopy(
+	rb: ^smart_socket.ReadBuffer,
+	maxPacketBytes: I64,
+	onPacket: (U8, Slice[U8]) -> Unit ! smart_socket.SocketError,
+) -> I64 ! smart_socket.SocketError {
+	let maxLen = EffectiveMaxMySqlPacketBytes(maxPacketBytes)
+	var count: I64 = 0
+	for true {
+		if (*rb).ReadableLen() < 4 {
+			break
+		}
+		let sl = (*rb).ReadableSlice()
+		let payloadLen = (sl[0] as I64) | ((sl[1] as I64) << 8) | ((sl[2] as I64) << 16)
+		let seq = sl[3]
+		if payloadLen > maxLen {
+			return .Err(smart_socket.SocketError.New(
+				.LimitExceeded,
+				"mysql: packet length " + payloadLen.ToString() + " exceeds maxPacketBytes " + maxLen.ToString(),
+			))
+		}
+		let totalLen = 4 + payloadLen
+		if (*rb).ReadableLen() < totalLen {
+			break
+		}
+		let body = sl[4..totalLen]
+		try onPacket(seq, body)
+		(*rb).Consume(totalLen)
+		count += 1
+	}
+	.Ok(count)
+}
+
+/// Encodes a single MySQL wire packet (`3B LE len + 1B seq + payload`) into an immutable
+/// `smart_socket.SharedBytes` payload for zero-copy writing or broadcasting.
+pub fun EncodeMySqlPacketShared(seq: U8, payload: Slice[U8]) -> smart_socket.SharedBytes ! smart_socket.SocketError {
+	let n = payload.Len()
+	if n > MAX_PACKET_LEN {
+		return .Err(smart_socket.SocketError.New(.LimitExceeded, "mysql: single packet payload exceeds MAX_PACKET_LEN"))
+	}
+	var buf = List[U8].WithCapacity(4 + n)
+	WriteU24Le(buf, n as U32)
+	buf.Push(seq)
+	if n > 0 {
+		buf.AppendSlice(payload)
+	}
+	.Ok(smart_socket.SharedBytes.FromOwned(var buf))
+}
+
+/// Encodes a MySQL `COM_QUERY` (`0x03`) command directly into an immutable `smart_socket.SharedBytes` packet.
+pub fun EncodeMySqlComQueryShared(sql: String, seq: U8) -> smart_socket.SharedBytes ! smart_socket.SocketError {
+	let payloadLen = 1 + sql.Len()
+	if payloadLen > MAX_PACKET_LEN {
+		return .Err(smart_socket.SocketError.New(.LimitExceeded, "mysql: COM_QUERY exceeds MAX_PACKET_LEN"))
+	}
+	var buf = List[U8].WithCapacity(4 + payloadLen)
+	WriteU24Le(buf, payloadLen as U32)
+	buf.Push(seq)
+	buf.Push(COM_QUERY)
+	if sql.Len() > 0 {
+		buf.AppendSlice(sql.Bytes())
+	}
+	.Ok(smart_socket.SharedBytes.FromOwned(var buf))
+}
+
+/// Coalesces a batch of MySQL wire packets into a single contiguous immutable `smart_socket.SharedBytes`.
+pub fun EncodeMySqlBatchShared(packets: List[PacketFrame]) -> smart_socket.SharedBytes ! smart_socket.SocketError {
+	var totalBytes: I64 = 0
+	var i: I64 = 0
+	for i < packets.Len() {
+		let n = packets[i].payload.Len()
+		if n > MAX_PACKET_LEN {
+			return .Err(smart_socket.SocketError.New(.LimitExceeded, "mysql: batch packet exceeds MAX_PACKET_LEN"))
+		}
+		totalBytes += 4 + n
+		i += 1
+	}
+	var buf = List[U8].WithCapacity(totalBytes)
+	i = 0
+	for i < packets.Len() {
+		let pkt = packets[i]
+		let n = pkt.payload.Len()
+		WriteU24Le(buf, n as U32)
+		buf.Push(pkt.sequenceId)
+		if n > 0 {
+			buf.AppendSlice(pkt.payload.AsSlice())
+		}
+		i += 1
+	}
+	.Ok(smart_socket.SharedBytes.FromOwned(var buf))
+}
+
+/// Enqueues an immutable `smart_socket.SharedBytes` MySQL payload onto `session` with zero copy.
+pub fun WriteMySqlShared(
+	session: smart_socket.Session,
+	shared: smart_socket.SharedBytes,
+) -> Unit ! smart_socket.SocketError {
+	session.WriteShared(shared)
+}
+
+/// Frames a single MySQL packet using a pooled buffer from `pool`, writes it to `session`,
+/// and immediately recycles the buffer back to `pool`.
+pub fun WriteMySqlPacketPooled(
+	session: smart_socket.Session,
+	pool: MySqlPacketBufferPool,
+	seq: U8,
+	payload: Slice[U8],
+) -> Unit ! smart_socket.SocketError {
+	let n = payload.Len()
+	if n > MAX_PACKET_LEN {
+		return .Err(smart_socket.SocketError.New(.LimitExceeded, "mysql: single packet payload exceeds MAX_PACKET_LEN"))
+	}
+	let buf = pool.Acquire(4 + n)
+	WriteU24Le(buf, n as U32)
+	buf.Push(seq)
+	if n > 0 {
+		buf.AppendSlice(payload)
+	}
+	let res = session.Write(buf.AsSlice())
+	pool.Release(buf)
+	res
+}
+
+fun IsMySqlTlsTimeoutMessage(msg: String) -> Bool {
+	let lo = AsciiLower(msg)
+	lo.Contains("timed out") || lo.Contains("timeout") || lo.Contains("would block") || lo.Contains("again")
+}
+
+/// Wraps a `lin-community/tls` TLS 1.3 `TlsStream` into a `smart_socket.CustomTransport`
+/// driven by `smart_socket.RunCustomSession`'s single-owner I/O loop (`--race` clean).
+pub fun WrapMySqlTlsTransport(stream: tls.TlsStream) -> smart_socket.CustomTransport {
+	let tsBox = box stream
+	smart_socket.CustomTransport{
+		readInto: (dst, maxChunk) => {
+			match (*tsBox).ReadIo(dst, maxChunk) {
+				.Ok(n) => .Ok(n)
+				.Err(e) => {
+					if e.kind == .TimedOut || e.kind == .WouldBlock || IsMySqlTlsTimeoutMessage(e.message) {
+						.Err(smart_socket.SocketError.New(.Timeout, e.message))
+					} else {
+						.Err(smart_socket.SocketError.New(.Tls, e.message))
+					}
+				}
+			}
+		}
+		writeAll: (data) => {
+			var off: I64 = 0
+			let total = data.Len()
+			for off < total {
+				match (*tsBox).WriteIo(data[off..total]) {
+					.Ok(w) => {
+						if w <= 0 {
+							return .Err(smart_socket.SocketError.New(.Tls, "mysql: short TLS write"))
+						}
+						off += w
+					}
+					.Err(e) => return .Err(smart_socket.SocketError.New(.Tls, e.message))
+				}
+			}
+			.Ok(.())
+		}
+		setReadTimeoutMs: (ms) => {
+			if ms > 0 {
+				(*tsBox).SetReadTimeout(time.Duration.FromMillis(ms))
+			} else {
+				(*tsBox).SetReadTimeout(time.Duration.Zero())
+			}
+		}
+		close: () => { (*tsBox).Close() }
+	}
+}
+
+fun WriteAllRawMySqlTcp(var tcp: net.TcpStream, data: Slice[U8]) -> Bool {
+	var off: I64 = 0
+	let total = data.Len()
+	for off < total {
+		match tcp.Write(data[off..total]) {
+			.Ok(w) => {
+				if w <= 0 {
+					return false
+				}
+				off += w
+			}
+			.Err(_) => return false
+		}
+	}
+	true
+}
+
+fun ReadExactRawMySqlTcp(var tcp: net.TcpStream, dst: List[U8], need: I64) -> Bool {
+	for dst.Len() < need {
+		let rem = need - dst.Len()
+		match tcp.Read(dst, rem) {
+			.Ok(n) => {
+				if n <= 0 {
+					return false
+				}
+			}
+			.Err(_) => return false
+		}
+	}
+	true
+}
+
+fun WrapMySqlPlainPrefixTransport(tcp: net.TcpStream, prefix: List[U8]) -> smart_socket.CustomTransport {
+	let tcpBox = box tcp
+	let prefBox = box prefix
+	let prefOff = box 0
+	smart_socket.CustomTransport{
+		readInto: (dst, maxChunk) => {
+			let rem = (*prefBox).Len() - *prefOff
+			if rem > 0 {
+				let take = if maxChunk > 0 && maxChunk < rem {
+					maxChunk
+				} else {
+					rem
+				}
+				dst.AppendSlice((*prefBox).AsSlice()[*prefOff..*prefOff + take])
+				*prefOff += take
+				if *prefOff >= (*prefBox).Len() {
+					(*prefBox).Clear()
+					*prefOff = 0
+				}
+				return .Ok(take)
+			}
+			match (*tcpBox).Read(dst, maxChunk) {
+				.Ok(n) => .Ok(n)
+				.Err(e) => {
+					if e.kind == .TimedOut || e.kind == .WouldBlock {
+						.Err(smart_socket.SocketError.New(.Timeout, e.message))
+					} else {
+						.Err(smart_socket.SocketError.New(.Io, e.message))
+					}
+				}
+			}
+		}
+		writeAll: (data) => {
+			var off: I64 = 0
+			let total = data.Len()
+			for off < total {
+				match (*tcpBox).Write(data[off..total]) {
+					.Ok(w) => {
+						if w <= 0 {
+							return .Err(smart_socket.SocketError.New(.Io, "mysql: short TCP write"))
+						}
+						off += w
+					}
+					.Err(e) => return .Err(smart_socket.SocketError.New(.Io, e.message))
+				}
+			}
+			.Ok(.())
+		}
+		setReadTimeoutMs: (ms) => {
+			if ms > 0 {
+				(*tcpBox).SetReadTimeout(time.Duration.FromMillis(ms))
+			} else {
+				(*tcpBox).SetReadTimeout(time.Duration.Zero())
+			}
+		}
+		close: () => { (*tcpBox).Close() }
+	}
+}
+
+/// Builds a `smart_socket.QuickServer.WithTransportAdapter` hook for MySQL `CLIENT_SSL` upgrade.
+///
+/// Sends the framed `initialHandshakePacket`, inspects the client's first response packet:
+/// - If it is a 32-byte `SSLRequest` with `CLIENT_SSL` set and `tlsSrvOpt` is `.Some(cfg)`,
+///   upgrades the socket in-place via `tls.TlsServer.AcceptTyped` and returns a `CustomTransport`.
+/// - If `requireTls` is true and the client did not send `SSLRequest`, fails closed.
+/// - Otherwise returns a prefix-replaying plaintext `CustomTransport` so the session receives
+///   the client's `HandshakeResponse41` seamlessly.
+pub fun BuildMySqlTlsServerAdapter(
+	initialHandshakePacket: smart_socket.SharedBytes,
+	tlsSrvOpt: ?tls.TlsServerConfig,
+	requireTls: Bool,
+) -> (net.TcpStream) -> smart_socket.CustomTransport ! smart_socket.SocketError {
+	(tcp0: net.TcpStream) => {
+		var tcp = tcp0
+		_ = tcp.SetNoDelay(true)
+		tcp.SetReadTimeout(time.Duration.FromMillis(10_000))
+		tcp.SetWriteTimeout(time.Duration.FromMillis(10_000))
+
+		if !WriteAllRawMySqlTcp(var tcp, initialHandshakePacket.AsSlice()) {
+			return .Err(smart_socket.SocketError.New(.Io, "mysql: failed sending InitialHandshakeV10"))
+		}
+
+		let first = List[U8].WithCapacity(64)
+		if !ReadExactRawMySqlTcp(var tcp, first, 4) {
+			return .Err(smart_socket.SocketError.New(.Closed, "mysql: EOF waiting for client handshake"))
+		}
+		let payloadLen = (first[0] as I64) | ((first[1] as I64) << 8) | ((first[2] as I64) << 16)
+		if payloadLen == 32 {
+			if !ReadExactRawMySqlTcp(var tcp, first, 36) {
+				return .Err(smart_socket.SocketError.New(.Closed, "mysql: truncated SSLRequest packet"))
+			}
+			let caps = (first[4] as U32) | ((first[5] as U32) << 8u32) | ((first[6] as U32) << 16u32) |
+				((first[7] as U32) << 24u32)
+			if (caps & CLIENT_SSL) != 0u32 {
+				match tlsSrvOpt {
+					.Some(tlsCfg) => {
+						match tls.TlsServer.AcceptTyped(tcp, tlsCfg) {
+							.Ok(ts) => return .Ok(WrapMySqlTlsTransport(ts))
+							.Err(e) => return .Err(smart_socket.SocketError.New(.Tls, e.ToString()))
+						}
+					}
+					.None => {
+						return .Err(smart_socket.SocketError.New(
+							.Tls,
+							"mysql: client requested CLIENT_SSL but server has no TLS config",
+						))
+					}
+				}
+			}
+		}
+
+		if requireTls {
+			return .Err(smart_socket.SocketError.New(.Tls, "mysql: TLS 1.3 (CLIENT_SSL) required"))
+		}
+		.Ok(WrapMySqlPlainPrefixTransport(tcp, first))
+	}
+}
+
+/// Dials a MySQL server, reads the initial handshake packet, sends a 32-byte `SSLRequest`,
+/// upgrades the TCP connection to TLS 1.3 (`lin-community/tls`), and returns a
+/// `(CustomTransport, initialHandshakeFrame)` pair ready for `smart_socket.RunCustomSession`.
+pub fun DialMySqlTlsCustomTransport(
+	host: String,
+	port: I64,
+	tlsCfg: tls.TlsClientConfig,
+	serverName: String,
+	timeoutMs: I64,
+) -> struct(smart_socket.CustomTransport, PacketFrame) ! MysqlError {
+	let dialHost = AsciiTrim(host)
+	if dialHost.Len() == 0 {
+		return .Err(MysqlError.New(.InvalidConfig, "mysql: host must not be empty"))
+	}
+	if port <= 0 || port > 65535 {
+		return .Err(MysqlError.New(.InvalidConfig, "mysql: invalid port"))
+	}
+	let addr = match net.SocketAddr.FromHostPort(dialHost, port as U16) {
+		.Some(a) => a
+		.None => {
+			let ips = match net.Resolve(dialHost) {
+				.Ok(list) => list
+				.Err(e) => return .Err(MysqlError.New(.Io, "mysql: DNS resolve failed: " + e.ToString()))
+			}
+			if ips.Len() == 0 {
+				return .Err(MysqlError.New(.Io, "mysql: DNS resolve returned no addresses"))
+			}
+			net.SocketAddr.New(ips[0], port as U16)
+		}
+	}
+	var tcp = match net.TcpStream.Connect(addr) {
+		.Ok(s) => s
+		.Err(e) => return .Err(MysqlError.New(.Io, "mysql: TCP connect failed: " + e.ToString()))
+	}
+	_ = tcp.SetNoDelay(true)
+	if timeoutMs > 0 {
+		let d = time.Duration.FromMillis(timeoutMs)
+		tcp.SetReadTimeout(d)
+		tcp.SetWriteTimeout(d)
+	}
+
+	let hdr = List[U8].WithCapacity(64)
+	if !ReadExactRawMySqlTcp(var tcp, hdr, 4) {
+		tcp.Close()
+		return .Err(MysqlError.New(.Io, "mysql: EOF reading server handshake header"))
+	}
+	let hsLen = (hdr[0] as I64) | ((hdr[1] as I64) << 8) | ((hdr[2] as I64) << 16)
+	let hsSeq = hdr[3]
+	if hsLen <= 0 || hsLen > 65_536 {
+		tcp.Close()
+		return .Err(MysqlError.New(.Protocol, "mysql: invalid initial handshake length"))
+	}
+	if !ReadExactRawMySqlTcp(var tcp, hdr, 4 + hsLen) {
+		tcp.Close()
+		return .Err(MysqlError.New(.Io, "mysql: truncated initial handshake payload"))
+	}
+	let hsPayload = List[U8].WithCapacity(hsLen)
+	hsPayload.AppendSlice(hdr.AsSlice()[4..4 + hsLen])
+	let hsFrame = PacketFrame{ sequenceId: hsSeq; payload: hsPayload }
+
+	// Send 32-byte MySQL SSLRequest packet with seq = hsSeq + 1.
+	let sslPayload = List[U8].WithCapacity(32)
+	let sslCaps = CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH | CLIENT_SSL
+	WriteU32Le(sslPayload, sslCaps)
+	WriteU32Le(sslPayload, DEFAULT_MAX_PACKET_SIZE)
+	sslPayload.Push(DEFAULT_CHARSET)
+	var zi: I64 = 0
+	for zi < 23 {
+		sslPayload.Push(0u8)
+		zi += 1
+	}
+	let sslWire = EncodePacket(sslPayload, (hsSeq as I64 + 1 & 0xFF) as U8)
+	if !WriteAllRawMySqlTcp(var tcp, sslWire.AsSlice()) {
+		tcp.Close()
+		return .Err(MysqlError.New(.Io, "mysql: failed writing SSLRequest"))
+	}
+
+	let sni = if serverName.Len() > 0 {
+		serverName
+	} else {
+		dialHost
+	}
+	match tls.TlsClient.HandshakeTyped(tcp, sni, tlsCfg) {
+		.Ok(ts) => .Ok(.(WrapMySqlTlsTransport(ts), hsFrame))
+		.Err(e) => {
+			tcp.Close()
+			.Err(MysqlError.New(.Io, "mysql: TLS 1.3 handshake failed: " + e.ToString()))
+		}
+	}
+}

@@ -1,0 +1,532 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import smart_socket
+import std.sync
+import std.testing
+import tls
+
+fun BuildMockInitialHandshakeV10Payload() -> List[U8] {
+	let p = List[U8].WithCapacity(96)
+	p.Push(10u8) // protocol version 10
+	WriteNulString(p, "8.4.0-smart-mock")
+	WriteU32Le(p, 42u32) // connection id
+	// auth-plugin-data-part-1 (8 bytes)
+	var i: I64 = 0
+	for i < 8 {
+		p.Push((0x31 + i) as U8)
+		i += 1
+	}
+	p.Push(0u8) // filler
+	let caps = CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH | CLIENT_SSL |
+		CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA | CLIENT_DEPRECATE_EOF
+	WriteU16Le(p, (caps & 0xFFFFu32) as U16)
+	p.Push(DEFAULT_CHARSET)
+	WriteU16Le(p, SERVER_STATUS_AUTOCOMMIT)
+	WriteU16Le(p, ((caps >> 16u32) & 0xFFFFu32) as U16)
+	p.Push(21u8) // auth plugin data len
+	i = 0
+	for i < 10 {
+		p.Push(0u8)
+		i += 1
+	}
+	// auth-plugin-data-part-2 (12 bytes + NUL)
+	i = 0
+	for i < 12 {
+		p.Push((0x41 + i) as U8)
+		i += 1
+	}
+	p.Push(0u8)
+	WriteNulString(p, AUTH_PLUGIN_CACHING_SHA2)
+	p
+}
+
+fun BuildMockOkPayload(affected: U64, lastId: U64) -> List[U8] {
+	let p = List[U8].WithCapacity(16)
+	p.Push(0x00u8)
+	WriteLenEncInt(p, affected)
+	WriteLenEncInt(p, lastId)
+	WriteU16Le(p, SERVER_STATUS_AUTOCOMMIT)
+	WriteU16Le(p, 0u16)
+	p
+}
+
+fun BuildMockColumnDefPayload(name: String, colType: U8) -> List[U8] {
+	let p = List[U8].WithCapacity(64)
+	WriteLenEncString(p, "def")
+	WriteLenEncString(p, "testdb")
+	WriteLenEncString(p, "users")
+	WriteLenEncString(p, "users")
+	WriteLenEncString(p, name)
+	WriteLenEncString(p, name)
+	WriteLenEncInt(p, 12u64)
+	WriteU16Le(p, CHARSET_UTF8MB4_GENERAL_CI as U16)
+	WriteU32Le(p, 255u32)
+	p.Push(colType)
+	WriteU16Le(p, 0u16)
+	p.Push(0u8)
+	WriteU16Le(p, 0u16)
+	p
+}
+
+fun BuildMockTextRowPayload(values: List[String]) -> List[U8] {
+	let p = List[U8].WithCapacity(64)
+	var i: I64 = 0
+	for i < values.Len() {
+		WriteLenEncString(p, values[i])
+		i += 1
+	}
+	p
+}
+
+@Test
+fun TestMySqlPacketProtocolFragmentedStickyAndLimit(t: ^testing.Test) {
+	let proto = MySqlPacketProtocol(64)
+	let dec = proto.decode
+	let enc = proto.encode
+
+	var wire = List[U8].WithCapacity(64)
+	let p1 = PacketFrame{ sequenceId: 0u8; payload: EncodeComQuery("SELECT 1") }
+	let p2 = PacketFrame{ sequenceId: 1u8; payload: EncodeComPing() }
+	t.Assert(enc(p1, var wire).IsOk())
+	t.Assert(enc(p2, var wire).IsOk())
+
+	var rb = smart_socket.ReadBuffer.New(16, 1024)
+	// Feed partial header (2 bytes) -> incomplete, cursor unchanged
+	t.Assert(rb.Append(wire.AsSlice()[0..2]).IsOk())
+	match dec(var rb) {
+		.Ok(.None) => {}
+		_ => t.Fail("expected None for 2-byte partial header")
+	}
+	t.Equal(rb.ReadableLen(), 2)
+
+	// Feed remaining bytes of both packets at once (sticky frames)
+	t.Assert(rb.Append(wire.AsSlice()[2..wire.Len()]).IsOk())
+	match dec(var rb) {
+		.Ok(.Some(f1)) => {
+			t.Equal(f1.sequenceId, 0u8)
+			t.Equal(f1.payload.Len(), p1.payload.Len())
+			t.Equal(f1.payload[0], COM_QUERY)
+		}
+		_ => t.Fail("expected first decoded MySQL frame")
+	}
+	match dec(var rb) {
+		.Ok(.Some(f2)) => {
+			t.Equal(f2.sequenceId, 1u8)
+			t.Equal(f2.payload.Len(), 1)
+			t.Equal(f2.payload[0], COM_PING)
+		}
+		_ => t.Fail("expected second decoded MySQL frame")
+	}
+	t.Equal(rb.ReadableLen(), 0)
+
+	// Oversize packet header must fail fast with LimitExceeded before waiting for body
+	let oversized: List[U8] = [0x41u8, 0x00u8, 0x00u8, 0x05u8]
+	t.Assert(rb.Append(oversized.AsSlice()).IsOk())
+	match dec(var rb) {
+		.Err(e) => t.Assert(e.kind == .LimitExceeded)
+		_ => t.Fail("expected LimitExceeded for oversized MySQL packet")
+	}
+}
+
+@Test
+fun TestMySqlZeroCopyDecodePoolAndSharedBatch(t: ^testing.Test) {
+	let pool = MySqlPacketBufferPool.New(4, 4096)
+	let b1 = pool.Acquire(256)
+	b1.Push(1u8)
+	pool.Release(b1)
+	let b2 = pool.Acquire(256)
+	t.Equal(b2.Len(), 0)
+	pool.Release(b2)
+	let stats = pool.Stats()
+	t.Equal(stats.0, 1) // 1 hit
+	t.Equal(stats.1, 1) // 1 miss
+	t.Equal(stats.2, 1) // 1 pooled
+
+	let batch = match EncodeMySqlBatchShared([
+		PacketFrame{ sequenceId: 0u8; payload: EncodeComQuery("SELECT 42") },
+		PacketFrame{ sequenceId: 1u8; payload: EncodeComPing() },
+	]) {
+		.Ok(sh) => sh
+		.Err(e) => {
+			t.Fail("EncodeMySqlBatchShared failed: " + e.ToString())
+			return
+		}
+	}
+	let rb = box smart_socket.ReadBuffer.New(64, 4096)
+	t.Assert((*rb).Append(batch.AsSlice()).IsOk())
+	let seenSeqs = List[U8].New()
+	let seenLens = List[I64].New()
+	let decoded = match DecodeMySqlPacketsZeroCopy(rb, 1024, (seq, payload) => {
+		seenSeqs.Push(seq)
+		seenLens.Push(payload.Len())
+		.Ok(.())
+	}) {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail("DecodeMySqlPacketsZeroCopy failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(decoded, 2)
+	t.Equal(seenSeqs[0], 0u8)
+	t.Equal(seenSeqs[1], 1u8)
+	t.Equal(seenLens[0], 10)
+	t.Equal(seenLens[1], 1)
+	t.Equal((*rb).ReadableLen(), 0)
+}
+
+@Test
+fun TestMySqlSmartSocketLoopbackMockE2E(t: ^testing.Test) {
+	let pool = MySqlPacketBufferPool.Default()
+	let hsPayload = BuildMockInitialHandshakeV10Payload()
+	let hsShared = match EncodeMySqlPacketShared(0u8, hsPayload.AsSlice()) {
+		.Ok(sh) => sh
+		.Err(e) => {
+			t.Fail("EncodeMySqlPacketShared failed: " + e.ToString())
+			return
+		}
+	}
+	let okShared = match EncodeMySqlPacketShared(2u8, BuildMockOkPayload(0u64, 0u64).AsSlice()) {
+		.Ok(sh) => sh
+		.Err(e) => {
+			t.Fail("EncodeMySqlPacketShared OK failed: " + e.ToString())
+			return
+		}
+	}
+
+	let srvProc = smart_socket.MessageProcessor[PacketFrame]{
+		process: (session, pkt) => {
+			if pkt.sequenceId == 1u8 {
+				// Client HandshakeResponse41 -> send OK_Packet
+				_ = WriteMySqlShared(session, okShared)
+				return
+			}
+			if pkt.payload.Len() > 0 && pkt.payload[0] == COM_QUERY {
+				let colCountPayload: List[U8] = [2u8]
+				let col1 = BuildMockColumnDefPayload("id", MYSQL_TYPE_LONGLONG)
+				let col2 = BuildMockColumnDefPayload("name", MYSQL_TYPE_VAR_STRING)
+				let row1 = BuildMockTextRowPayload(["7", "lin-smart-socket"])
+				let eof = BuildMockOkPayload(0u64, 0u64)
+				eof.Set(0, 0xFEu8)
+				// Send column count via pooled buffer and remaining resultset frames via SharedBytes batch
+				_ = WriteMySqlPacketPooled(session, pool, 1u8, colCountPayload.AsSlice())
+				if let .Ok(rsBatch) = EncodeMySqlBatchShared([
+					PacketFrame{ sequenceId: 2u8; payload: col1 },
+					PacketFrame{ sequenceId: 3u8; payload: col2 },
+					PacketFrame{ sequenceId: 4u8; payload: row1 },
+					PacketFrame{ sequenceId: 5u8; payload: eof },
+				]) {
+					_ = WriteMySqlShared(session, rsBatch)
+				}
+			} else if pkt.payload.Len() > 0 && pkt.payload[0] == COM_PING {
+				_ = WriteMySqlPacketPooled(session, pool, 1u8, BuildMockOkPayload(0u64, 0u64).AsSlice())
+			}
+		}
+		onStateEvent: (session, ev) => {
+			match ev {
+				.NewSession => {
+					_ = WriteMySqlShared(session, hsShared)
+				}
+				_ => {}
+			}
+		}
+	}
+
+	var srv = smart_socket.QuickServer[PacketFrame].New(MySqlPacketProtocol(65_536), srvProc)
+	match srv.Listen("127.0.0.1", 0u16) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("QuickServer Listen failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		srv.Shutdown()
+	}
+	match srv.Start() {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("QuickServer Start failed: " + e.ToString())
+			return
+		}
+	}
+
+	let rxCh = Channel[PacketFrame].New(16)
+	let cliProc = smart_socket.MessageProcessor[PacketFrame].FromHandler { _s, pkt =>
+		_ = rxCh.TrySend(pkt)
+	}
+	var cli = smart_socket.QuickClient[PacketFrame].New(MySqlPacketProtocol(65_536), cliProc)
+	let session = match cli.Connect("127.0.0.1:" + srv.Port().ToString()) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("QuickClient Connect failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		cli.Close()
+	}
+
+	// 1. Receive InitialHandshakeV10 (seq 0)
+	let hsPkt = match rxCh.RecvTimeoutMs(5000) {
+		.Ok(p) => p
+		_ => {
+			t.Fail("timed out waiting for InitialHandshakeV10")
+			return
+		}
+	}
+	t.Equal(hsPkt.sequenceId, 0u8)
+	t.Equal(hsPkt.payload[0], 10u8)
+
+	// 2. Send HandshakeResponse41 (seq 1)
+	let authResp = EncodeHandshakeResponse41(HandshakeResponse41{
+		capabilityFlags: CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH |
+			CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA | CLIENT_DEPRECATE_EOF
+		maxPacketSize: DEFAULT_MAX_PACKET_SIZE
+		characterSet: DEFAULT_CHARSET
+		username: "root"
+		authResponse: []
+		database: "testdb"
+		authPluginName: AUTH_PLUGIN_CACHING_SHA2
+	})
+	let hsRespShared = match EncodeMySqlPacketShared(1u8, authResp.AsSlice()) {
+		.Ok(sh) => sh
+		.Err(e) => {
+			t.Fail("EncodeMySqlPacketShared failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(WriteMySqlShared(session, hsRespShared).IsOk())
+	t.Assert(session.Flush(3000).IsOk())
+
+	let okPkt = match rxCh.RecvTimeoutMs(5000) {
+		.Ok(p) => p
+		_ => {
+			t.Fail("timed out waiting for OK_Packet")
+			return
+		}
+	}
+	t.Equal(okPkt.sequenceId, 2u8)
+	t.Assert(ParseOkPacket(okPkt.payload, true).IsOk())
+
+	// 3. Send COM_QUERY via zero-copy SharedBytes
+	let queryShared = match EncodeMySqlComQueryShared("SELECT id, name FROM users LIMIT 1", 0u8) {
+		.Ok(sh) => sh
+		.Err(e) => {
+			t.Fail("EncodeMySqlComQueryShared failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(WriteMySqlShared(session, queryShared).IsOk())
+	t.Assert(session.Flush(3000).IsOk())
+
+	// Receive column count + 2 ColumnDefinition41 + 1 ResultsetRow + EOF
+	let cntPkt = match rxCh.RecvTimeoutMs(5000) {
+		.Ok(p) => p
+		_ => {
+			t.Fail("timed out waiting for column count")
+			return
+		}
+	}
+	t.Equal(cntPkt.payload[0], 2u8)
+	let col1Pkt = match rxCh.RecvTimeoutMs(5000) {
+		.Ok(p) => p
+		_ => {
+			t.Fail("timed out waiting for col1")
+			return
+		}
+	}
+	let col2Pkt = match rxCh.RecvTimeoutMs(5000) {
+		.Ok(p) => p
+		_ => {
+			t.Fail("timed out waiting for col2")
+			return
+		}
+	}
+	let rowPkt = match rxCh.RecvTimeoutMs(5000) {
+		.Ok(p) => p
+		_ => {
+			t.Fail("timed out waiting for row")
+			return
+		}
+	}
+	let eofPkt = match rxCh.RecvTimeoutMs(5000) {
+		.Ok(p) => p
+		_ => {
+			t.Fail("timed out waiting for EOF")
+			return
+		}
+	}
+	t.Equal(eofPkt.payload[0], 0xFEu8)
+
+	let c1 = match ParseColumnDefinition41(col1Pkt.payload) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("ParseColumnDefinition41 col1 failed: " + e.ToString())
+			return
+		}
+	}
+	let c2 = match ParseColumnDefinition41(col2Pkt.payload) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("ParseColumnDefinition41 col2 failed: " + e.ToString())
+			return
+		}
+	}
+	let vals = match DecodeTextRow(rowPkt.payload, [c1, c2]) {
+		.Ok(vs) => vs
+		.Err(e) => {
+			t.Fail("DecodeTextRow failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(vals.Len(), 2)
+	t.Equal(vals[0].AsI64() ?? 0, 7)
+	t.Equal(vals[1].AsString() ?? "", "lin-smart-socket")
+
+	// Verify pooled buffer was used on server side
+	let poolStats = pool.Stats()
+	t.Assert(poolStats.0 + poolStats.1 >= 1)
+}
+
+@Test
+fun TestMySqlSmartSocketTlsCustomTransportHook(t: ^testing.Test) {
+	let srvTlsCfg = match tls.TlsServerConfig.SelfSignedEd25519Typed("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("SelfSignedEd25519Typed failed: " + e.ToString())
+			return
+		}
+	}
+	let caPem = tls.EncodePemBlock("CERTIFICATE", srvTlsCfg.certChainDer[0])
+
+	let hsShared = match EncodeMySqlPacketShared(0u8, BuildMockInitialHandshakeV10Payload().AsSlice()) {
+		.Ok(sh) => sh
+		.Err(e) => {
+			t.Fail("EncodeMySqlPacketShared failed: " + e.ToString())
+			return
+		}
+	}
+	let okShared = match EncodeMySqlPacketShared(1u8, BuildMockOkPayload(1u64, 99u64).AsSlice()) {
+		.Ok(sh) => sh
+		.Err(e) => {
+			t.Fail("EncodeMySqlPacketShared failed: " + e.ToString())
+			return
+		}
+	}
+
+	let srvProc = smart_socket.MessageProcessor[PacketFrame].FromHandler { session, pkt =>
+		if pkt.payload.Len() > 0 && pkt.payload[0] == COM_PING {
+			_ = WriteMySqlShared(session, okShared)
+		}
+	}
+	var srv = smart_socket.QuickServer[PacketFrame]
+		.New(MySqlPacketProtocol(65_536), srvProc)
+		.WithTransportAdapter(BuildMySqlTlsServerAdapter(hsShared, .Some(srvTlsCfg), true))
+	t.Assert(srv.Listen("127.0.0.1", 0u16).IsOk())
+	defer {
+		srv.Shutdown()
+	}
+	t.Assert(srv.Start().IsOk())
+
+	var cliTlsCfg = tls.TlsClientConfig.Default()
+	cliTlsCfg.serverName = "localhost"
+	t.Assert(cliTlsCfg.AddRootCaPemTyped(caPem).IsOk())
+
+	let dialed = match DialMySqlTlsCustomTransport("127.0.0.1", srv.Port() as I64, cliTlsCfg, "localhost", 5000) {
+		.Ok(pair) => pair
+		.Err(e) => {
+			t.Fail("DialMySqlTlsCustomTransport failed: " + e.ToString())
+			return
+		}
+	}
+	let customTr = dialed.0
+	let hsFrame = dialed.1
+	t.Equal(hsFrame.sequenceId, 0u8)
+	t.Equal(hsFrame.payload[0], 10u8)
+
+	let replyCh = Channel[PacketFrame].New(4)
+	let opts = smart_socket.ServerOptions{}
+	let session = smart_socket.Session.New(1, "127.0.0.1", true, opts, .None, .None)
+	let cliProc = smart_socket.MessageProcessor[PacketFrame].FromHandler { _s, pkt =>
+		_ = replyCh.TrySend(pkt)
+	}
+	let wg = sync.WaitGroup.New()
+	wg.Add(1)
+	_ = spawn {
+		smart_socket.RunCustomSession(
+			session,
+			customTr,
+			opts,
+			MySqlPacketProtocol(65_536),
+			List[smart_socket.Plugin[PacketFrame]].New(),
+			cliProc,
+		)
+		wg.Done()
+	}
+
+	let pingShared = match EncodeMySqlPacketShared(0u8, EncodeComPing().AsSlice()) {
+		.Ok(sh) => sh
+		.Err(e) => {
+			t.Fail("EncodeMySqlPacketShared ping failed: " + e.ToString())
+			session.Close(true)
+			wg.Wait()
+			return
+		}
+	}
+	t.Assert(WriteMySqlShared(session, pingShared).IsOk())
+	let pong = match replyCh.RecvTimeoutMs(5000) {
+		.Ok(p) => p
+		_ => {
+			t.Fail("timed out waiting for TLS COM_PING OK_Packet")
+			session.Close(true)
+			wg.Wait()
+			return
+		}
+	}
+	let okRes = match ParseOkPacket(pong.payload, true) {
+		.Ok(o) => o
+		.Err(e) => {
+			t.Fail("ParseOkPacket failed: " + e.ToString())
+			session.Close(true)
+			wg.Wait()
+			return
+		}
+	}
+	t.Equal(okRes.affectedRows, 1u64)
+	t.Equal(okRes.lastInsertId, 99u64)
+	session.Close(true)
+	wg.Wait()
+}
+
+@Bench
+fun BenchMySqlPacketProtocolZeroCopyDecode(b: ^testing.Bench) {
+	let batch = match EncodeMySqlBatchShared([
+		PacketFrame{
+			sequenceId: 0u8
+			payload: EncodeComQuery("SELECT id, name, email FROM users WHERE active = 1")
+		},
+		PacketFrame{
+			sequenceId: 1u8
+			payload: EncodeComQuery("SELECT count(*) FROM orders")
+		},
+		PacketFrame{ sequenceId: 2u8; payload: EncodeComPing() },
+	]) {
+		.Ok(sh) => sh
+		.Err(_) => return
+	}
+	let wire = batch.AsSlice()
+	let rb = box smart_socket.ReadBuffer.New(512, 4096)
+	b.SetBytes(wire.Len())
+	b.Iter { =>
+		_ = (*rb).Append(wire)
+		let count = match DecodeMySqlPacketsZeroCopy(rb, 65_536, (_seq, payload) => {
+			b.Keep(payload.Len())
+			.Ok(.())
+		}) {
+			.Ok(n) => n
+			.Err(_) => 0
+		}
+		b.Keep(count)
+	}
+}

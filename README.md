@@ -6,7 +6,8 @@ Pure-Lin MySQL wire protocol client (v10 / 4.1+ / 8.0 / 8.4) with a unified `Pla
 
 ## Features
 
-- **100% `[pure]` with pure-Lin TLS 1.3 & `lin-community/db` Adapter**: No C bindings, no `std.ffi`, no `@Extern`/`@Link`. Only pure-Lin dependencies are `lin-community/db` (`>=0.2.0`) and `lin-community/tls` (`>=0.5.0`). Target-independent wire codec, cryptography, and `db` value conversions (`src/protocol.lin`, `src/auth.lin`, `src/db_adapter.lin`) with networked client and pool guarded by `@file:When(BuildTarget.HAS_NET)`.
+- **100% `[pure]` with pure-Lin TLS 1.3, `smart-socket`, & `lin-community/db` Adapter**: No C bindings, no `std.ffi`, no `@Extern`/`@Link`. Pure-Lin dependencies are `lin-community/db` (`>=0.2.0`), `lin-community/tls` (`>=0.5.0`), and `lin-community/smart-socket` (`^0.2.3`). Target-independent wire codec, cryptography, and `db` value conversions (`src/protocol.lin`, `src/auth.lin`, `src/db_adapter.lin`) with networked client, pool, and `smart-socket` framing adapter guarded by `@file:When(BuildTarget.HAS_NET)`.
+- **`smart-socket` Transport Adapter (`src/smart_transport.lin`)**: Exposes `MySqlPacketProtocol` (zero-copy 3-byte LE length + 1-byte sequence ID framing directly on `smart_socket.ReadBuffer`), `DecodeMySqlPacketsZeroCopy`, bounded `MySqlPacketBufferPool`, `SharedBytes` single/batch query writers (`EncodeMySqlComQueryShared`, `EncodeMySqlBatchShared`), and optional `lin-community/tls` `CustomTransport` hooks (`WrapMySqlTlsTransport`, `BuildMySqlTlsServerAdapter`, `DialMySqlTlsCustomTransport`).
 - **Unified `Plain | Tls` transport (`CLIENT_SSL`)**: `MysqlConfig.tlsEnabled = true` negotiates MySQL `CLIENT_SSL` (SSLRequest + TLS 1.3 handshake) over `std.net` v2 zero-copy sockets and IPv4/IPv6. Server certificates and hostnames are verified by default; optional `rootCaPem` enables private CAs and `serverName` overrides SNI/hostname verification. TLS failures never downgrade to plaintext.
 - **Stock MySQL 8.0 / 8.4 Authentication**:
   - `caching_sha2_password`: SHA-256 fast-auth (`0x03`) **and** full-auth (`0x04`). Over TLS 1.3 the NUL-terminated password is sent on the encrypted channel; over plaintext TCP the client requests the server RSA public key (`0x02`) only when `allowPublicKeyRetrieval=true` (default `false`) and uses a pure-Lin ASN.1 DER SPKI/PKCS#1 PEM parser + arbitrary-precision `BigUint` modular exponentiation + RFC 8017 RSAES-OAEP-SHA1 encryption. Connects directly to stock MySQL 8.4.
@@ -40,7 +41,7 @@ Pure-Lin MySQL wire protocol client (v10 / 4.1+ / 8.0 / 8.4) with a unified `Pla
 lin fetch
 ```
 
-Requires Lin `>=0.22.0`. Dependencies: `lin-community/db >=0.2.0`, `lin-community/tls >=0.5.0`.
+Requires Lin `>=0.22.0`. Dependencies: `lin-community/db >=0.2.0`, `lin-community/tls >=0.5.0`, `lin-community/smart-socket ^0.2.3`.
 
 ## Usage
 

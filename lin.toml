@@ -10,3 +10,4 @@ license = "Apache-2.0"
 [dependencies]
 "lin-community/db" = ">=0.2.0"
 "lin-community/tls" = ">=0.5.0"
+smart_socket = { pkg = "lin-community/smart-socket", version = "^0.2.3" }

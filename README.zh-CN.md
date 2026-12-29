@@ -6,7 +6,8 @@
 
 ## 特性
 
-- **100% `[pure]`、纯 Lin TLS 1.3 与 `lin-community/db` 适配**：无 C 绑定、无 `std.ffi`、无 `@Extern`/`@Link`，仅依赖纯 Lin 包 `lin-community/db`（`>=0.2.0`）与 `lin-community/tls`（`>=0.5.0`）。协议编解码、认证加密与 `db` 值转换（`src/protocol.lin`、`src/auth.lin`、`src/db_adapter.lin`）与目标平台解耦，网络客户端与连接池由 `@file:When(BuildTarget.HAS_NET)` 守护。
+- **100% `[pure]`、纯 Lin TLS 1.3、`smart-socket` 与 `lin-community/db` 适配**：无 C 绑定、无 `std.ffi`、无 `@Extern`/`@Link`，仅依赖纯 Lin 包 `lin-community/db`（`>=0.2.0`）、`lin-community/tls`（`>=0.5.0`）与 `lin-community/smart-socket`（`^0.2.3`）。协议编解码、认证加密与 `db` 值转换（`src/protocol.lin`、`src/auth.lin`、`src/db_adapter.lin`）与目标平台解耦，网络客户端、连接池与 `smart-socket` 传输适配器由 `@file:When(BuildTarget.HAS_NET)` 守护。
+- **`smart-socket` 传输适配器（`src/smart_transport.lin`）**：提供 `MySqlPacketProtocol`（基于 `smart_socket.ReadBuffer` 的 3 字节小端长度 + 1 字节序号零拷贝分帧）、`DecodeMySqlPacketsZeroCopy`、有界 `MySqlPacketBufferPool`、`SharedBytes` 单条/批量查询写入（`EncodeMySqlComQueryShared`、`EncodeMySqlBatchShared`）以及可选 `lin-community/tls` `CustomTransport` 钩子（`WrapMySqlTlsTransport`、`BuildMySqlTlsServerAdapter`、`DialMySqlTlsCustomTransport`）。
 - **统一 `Plain | Tls` 传输层（`CLIENT_SSL`）**：设置 `MysqlConfig.tlsEnabled = true` 即可在 `std.net` v2 零拷贝套接字（IPv4/IPv6）上协商 `CLIENT_SSL`（SSLRequest + TLS 1.3 握手）。默认校验证书链与主机名；支持 `rootCaPem` 注入私有 CA 与 `serverName` 覆盖 SNI/主机名校验。TLS 失败绝不降级回明文。
 - **原生 MySQL 8.0 / 8.4 认证支持**：
   - `caching_sha2_password`：完整支持 SHA-256 快速认证（`0x03`）与完整认证（`0x04`）。在 TLS 1.3 下直接通过加密通道发送 NUL 结尾密码；明文 TCP 下仅当显式开启 `allowPublicKeyRetrieval=true`（默认 `false`）时请求服务端 RSA 公钥（`0x02`），并使用纯 Lin ASN.1 DER SPKI/PKCS#1 PEM 解析器、`BigUint` 模幂与 RFC 8017 RSAES-OAEP-SHA1 加密密码，可直连官方 MySQL 8.4。
@@ -40,7 +41,7 @@
 lin fetch
 ```
 
-要求 Lin `>=0.22.0`。依赖：`lin-community/db >=0.2.0`、`lin-community/tls >=0.5.0`。
+要求 Lin `>=0.22.0`。依赖：`lin-community/db >=0.2.0`、`lin-community/tls >=0.5.0`、`lin-community/smart-socket ^0.2.3`。
 
 ## 使用示例
 
