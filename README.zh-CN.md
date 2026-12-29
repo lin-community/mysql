@@ -24,17 +24,32 @@
   - 类型化 `MysqlValue`（`Null`、`Bool`、`Int`、`Uint`、`Float`、`Text`、`Bytes`）与 `MysqlRow` 读取器（`GetString`、`GetI64`、`GetU64`、`GetF64`、`GetBool`、`GetBytes`、`IsNull` 及 `*ByName` 变体）。
   - `MysqlPool`：带借出健康检查（`Ping`）与未提交事务自动回滚的可复用连接池。
 
-## 近期变更（`0.3.0`）
+## 近期变更（`0.3.3`）
 
-- 新增 `lin-community/db` `0.2.0` 驱动适配（`src/db_adapter.lin`、`src/db_pool_adapter.lin`），提供 `mysql.OpenDatabase`、`mysql.OpenDatabaseWithLimits` 与 `mysql.WrapPool`。
-- 升级至 Lin `>=0.22.0` 与 `lin-community/tls >=0.5.0`。
-- 新增 `ReadUnaligned`/`WriteUnaligned` 小端线协议原语、零拷贝单帧封包及零分配文本行/`LenEnc` 解码。
+- 将小端线协议原语（`WriteU{16,24,32,64}Le`、`ReadU{16,24,32,64}Le`、`WriteLenEncInt`）由逐整数 `fixed` GC 钉住替换为零钉住 `@NoGC` 实现，并为 `HasNulByte` / `ReadNulString` 引入 `@NoGC` 64 位 SWAR NUL 扫描。
+- 新增零分配增量 API（`0 breaking`）：`MysqlFieldSpan`、`DecodeTextRowSpansInto`、`DecodeTextRowInto`、`ReadLenEncIntSlice`、`ReadLenEncSpan`、`EncodePacketInto`、`EncodePacketWithMaxChunkInto`、`DecodePacketSpan`、`EncodeComQueryInto`、`EncodeComStmtExecuteInto`。
+- 为 `MysqlConn` 新增可复用 `writeBuf`、零分配 4 字节包头解析与原地接收缓冲区压缩，并移除 `MysqlPool` 锁路径中的全部 `box` 堆分配。
+
+## 基准测试（`Lin 0.22.0-rc.1`，Apple M6 `aarch64-macos`）
+
+测试命令：`lin bench . --samples 5 --time 200ms`：
+
+| 基准项 | `0.3.2` 基线 | `0.3.3` | 吞吐（`0.3.3`） | 分配（`0.3.3`） | 加速比 |
+|---|---:|---:|---:|---:|---:|
+| `BenchDecodeTextRowSpansInto` 对比 `BenchDecodeTextRow` | 597.3 ns（3 allocs） | **41.8 ns** | **774.8 MB/s** | **0 B / 0** | **14.29×** |
+| `BenchPacketEncodeDecodeInto` 对比 `BenchPacketEncodeDecode` | 1.4 us（4 allocs） | **169.3 ns** | **22.53 GB/s** | **0 B / 0** | **8.27×** |
+| `BenchLenEncSpanRoundTrip` 对比 `BenchLenEncRoundTrip` | 48.0 us（255 allocs） | **7.6 us** | **901.9 MB/s** | **0 B / 0** | **6.32×** |
+| `BenchEncodeComStmtExecuteInto` | — | **410.7 ns** | **125.4 MB/s** | **0 B / 0** | 零分配 |
+| `BenchDecodeTextRow` | 597.3 ns | **497.1 ns** | **65.2 MB/s** | 160 B / 3 | **1.20×** |
+| `BenchLenEncRoundTrip` | 48.0 us | **43.2 us** | **159.6 MB/s** | 8.0 KB / 257 | **1.11×** |
+| `BenchPlainTransportWrite1KB` | 766.1 ns | **735.3 ns** | **1.30 GB/s** | **0 B / 0** | **1.04×** |
+| `BenchMySqlPacketProtocolZeroCopyDecode` | 198.4 ns | **195.3 ns** | **449.3 MB/s** | 16 B / 1 | **1.02×** |
 
 ## 安装
 
 ```toml
 [dependencies]
-"lin-community/mysql" = "0.3.0"
+"lin-community/mysql" = "0.3.3"
 ```
 
 ```bash

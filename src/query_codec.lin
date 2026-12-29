@@ -1,21 +1,22 @@
 import std.encoding
 
-/// Encodes a `COM_STMT_EXECUTE` (`0x17`) binary protocol command payload with typed parameters.
-pub fun EncodeComStmtExecute(stmtId: U32, params: List[MysqlValue]) -> List[U8] {
+/// Appends a `COM_STMT_EXECUTE` (`0x17`) binary protocol command payload with typed parameters
+/// into reusable buffer `out` with zero heap allocations when `out` has sufficient capacity.
+pub fun EncodeComStmtExecuteInto(out: List[U8], stmtId: U32, params: Slice[MysqlValue]) {
 	let numParams = params.Len()
 	let bitmapLen = if numParams == 0 {
 		0
 	} else {
 		(numParams + 7) / 8
 	}
-	let out: List[U8] = List[U8].WithCapacity(10 + bitmapLen + 1 + numParams * 10)
+	out.Reserve(10 + bitmapLen + 1 + numParams * 10)
 	out.Push(COM_STMT_EXECUTE)
 	WriteU32Le(out, stmtId)
 	out.Push(0 as U8) // flags: CURSOR_TYPE_NO_CURSOR
 	WriteU32Le(out, 1 as U32) // iteration_count = 1
 
 	if numParams == 0 {
-		return out
+		return
 	}
 
 	// Null bitmap: (numParams + 7) / 8 bytes (0-bit offset for execute request), written directly into `out`.
@@ -100,6 +101,18 @@ pub fun EncodeComStmtExecute(stmtId: U32, params: List[MysqlValue]) -> List[U8] 
 		}
 		i += 1
 	}
+}
+
+/// Encodes a `COM_STMT_EXECUTE` (`0x17`) binary protocol command payload with typed parameters.
+pub fun EncodeComStmtExecute(stmtId: U32, params: List[MysqlValue]) -> List[U8] {
+	let numParams = params.Len()
+	let bitmapLen = if numParams == 0 {
+		0
+	} else {
+		(numParams + 7) / 8
+	}
+	let out: List[U8] = List[U8].WithCapacity(10 + bitmapLen + 1 + numParams * 10)
+	EncodeComStmtExecuteInto(out, stmtId, params.AsSlice())
 	out
 }
 

@@ -192,6 +192,7 @@ pub struct MysqlConn {
 	stream: Transport
 	rxBuf: List[U8]
 	rxPos: I64
+	writeBuf: List[U8] = []
 	nextSeq: U8
 	serverVersion: String
 	connectionId: U32
@@ -261,12 +262,14 @@ def MysqlConn {
 		let stream = Transport.Plain(tcp)
 
 		let rxInit: List[U8] = List[U8].WithCapacity(RX_RECV_CHUNK_SIZE)
+		let txInit: List[U8] = List[U8].WithCapacity(512)
 		let stmtCache: Map[String, PreparedStmt] = [:]
 		let stmtCacheOrder: List[String] = []
 		var conn = MysqlConn{
 			stream: stream
 			rxBuf: rxInit
 			rxPos: 0
+			writeBuf: txInit
 			nextSeq: 0 as U8
 			serverVersion: ""
 			connectionId: 0 as U32
@@ -360,7 +363,9 @@ def MysqlConn {
 		if self.closed {
 			return
 		}
-		_ = self.SendPayload(EncodeComQuit(), 0 as U8)
+		self.writeBuf.Clear()
+		self.writeBuf.Push(COM_QUIT)
+		_ = self.SendPayloadSlice(self.writeBuf.AsSlice(), 0 as U8)
 		self.stream.Close()
 		self.closed = true
 	}
@@ -371,7 +376,9 @@ def MysqlConn {
 		if self.closed {
 			return .Err(MysqlError.New(.Closed, "mysql: connection is closed"))
 		}
-		_ = try self.SendPayload(EncodeComPing(), 0 as U8)
+		self.writeBuf.Clear()
+		self.writeBuf.Push(COM_PING)
+		_ = try self.SendPayloadSlice(self.writeBuf.AsSlice(), 0 as U8)
 		let pktRes = try self.RecvPayload()
 		let pkt = pktRes.0
 		if pkt.Len() == 0 {
@@ -392,7 +399,9 @@ def MysqlConn {
 		if self.closed {
 			return .Err(MysqlError.New(.Closed, "mysql: connection is closed"))
 		}
-		_ = try self.SendPayload(EncodeComQuery(sql), 0 as U8)
+		self.writeBuf.Clear()
+		EncodeComQueryInto(self.writeBuf, sql)
+		_ = try self.SendPayloadSlice(self.writeBuf.AsSlice(), 0 as U8)
 		self.ReadExecResponse()
 	}
 
@@ -402,7 +411,9 @@ def MysqlConn {
 		if self.closed {
 			return .Err(MysqlError.New(.Closed, "mysql: connection is closed"))
 		}
-		_ = try self.SendPayload(EncodeComQuery(sql), 0 as U8)
+		self.writeBuf.Clear()
+		EncodeComQueryInto(self.writeBuf, sql)
+		_ = try self.SendPayloadSlice(self.writeBuf.AsSlice(), 0 as U8)
 		self.ReadQueryResponse(false)
 	}
 
@@ -412,7 +423,13 @@ def MysqlConn {
 		if self.closed {
 			return .Err(MysqlError.New(.Closed, "mysql: connection is closed"))
 		}
-		_ = try self.SendPayload(EncodeComStmtPrepare(sql), 0 as U8)
+		self.writeBuf.Clear()
+		self.writeBuf.Reserve(1 + sql.Len())
+		self.writeBuf.Push(COM_STMT_PREPARE)
+		if sql.Len() > 0 {
+			self.writeBuf.AppendSlice(sql.Bytes())
+		}
+		_ = try self.SendPayloadSlice(self.writeBuf.AsSlice(), 0 as U8)
 		let pktRes = try self.RecvPayload()
 		let pkt = pktRes.0
 		if pkt.Len() == 0 {
@@ -469,7 +486,9 @@ def MysqlConn {
 		if params.Len() != stmt.numParams as I64 {
 			return .Err(MysqlError.New(.InvalidInput, "mysql: parameter count mismatch"))
 		}
-		_ = try self.SendPayload(EncodeComStmtExecute(stmt.id, params), 0 as U8)
+		self.writeBuf.Clear()
+		EncodeComStmtExecuteInto(self.writeBuf, stmt.id, params.AsSlice())
+		_ = try self.SendPayloadSlice(self.writeBuf.AsSlice(), 0 as U8)
 		self.ReadExecResponse()
 	}
 
@@ -482,7 +501,9 @@ def MysqlConn {
 		if params.Len() != stmt.numParams as I64 {
 			return .Err(MysqlError.New(.InvalidInput, "mysql: parameter count mismatch"))
 		}
-		_ = try self.SendPayload(EncodeComStmtExecute(stmt.id, params), 0 as U8)
+		self.writeBuf.Clear()
+		EncodeComStmtExecuteInto(self.writeBuf, stmt.id, params.AsSlice())
+		_ = try self.SendPayloadSlice(self.writeBuf.AsSlice(), 0 as U8)
 		self.ReadQueryResponse(true)
 	}
 
@@ -492,7 +513,11 @@ def MysqlConn {
 		if self.closed {
 			return .Err(MysqlError.New(.Closed, "mysql: connection is closed"))
 		}
-		_ = try self.SendPayload(EncodeComStmtClose(stmt.id), 0 as U8)
+		self.writeBuf.Clear()
+		self.writeBuf.Reserve(5)
+		self.writeBuf.Push(COM_STMT_CLOSE)
+		WriteU32Le(self.writeBuf, stmt.id)
+		_ = try self.SendPayloadSlice(self.writeBuf.AsSlice(), 0 as U8)
 		.Ok(.())
 	}
 

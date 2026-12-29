@@ -175,7 +175,94 @@ fun BenchPlainTransportWrite1KB(b: ^testing.Bench) {
 		}
 	}
 	(*holder).tr.Close()
+	_ = drainTask.Join()
 	var l = listener
 	l.Close()
-	_ = drainTask.Join()
+}
+
+@Bench
+fun BenchPacketEncodeDecodeInto(b: ^testing.Bench) {
+	let payload: List[U8] = MakeByteRange(0, 4096)
+	let out: List[U8] = List[U8].WithCapacity(4100)
+	b.SetBytes(payload.Len())
+	b.Iter { =>
+		out.Clear()
+		EncodePacketInto(out, payload.AsSlice(), 0u8)
+		match DecodePacketSpan(out.AsSlice(), 0) {
+			.Ok(sp) => b.Keep(sp.2)
+			.Err(_) => b.Keep(0)
+		}
+	}
+}
+
+@Bench
+fun BenchLenEncSpanRoundTrip(b: ^testing.Bench) {
+	let buf: List[U8] = []
+	var i: I64 = 0
+	for i < 256 {
+		WriteLenEncInt(buf, (i * 1000003) as U64)
+		WriteLenEncString(buf, "lin-mysql-bench-" + FormatI64(i))
+		i += 1
+	}
+	let sl = buf.AsSlice()
+	b.SetBytes(buf.Len())
+	b.Iter { =>
+		var pos: I64 = 0
+		var acc: U64 = 0u64
+		var k: I64 = 0
+		for k < 256 {
+			match ReadLenEncIntSlice(sl, pos) {
+				.Ok(r) => {
+					acc += r.0
+					pos = r.1
+				}
+				.Err(_) => break
+			}
+			match ReadLenEncSpan(sl, pos) {
+				.Ok(sp) => {
+					acc += sp.1 as U64
+					pos = sp.2
+				}
+				.Err(_) => break
+			}
+			k += 1
+		}
+		b.Keep(acc)
+	}
+}
+
+@Bench
+fun BenchDecodeTextRowSpansInto(b: ^testing.Bench) {
+	let payload: List[U8] = []
+	WriteLenEncString(payload, "123456789")
+	WriteLenEncString(payload, "alice@example.com")
+	WriteLenEncString(payload, "19.95")
+	let sl = payload.AsSlice()
+	let spans: List[MysqlFieldSpan] = List[MysqlFieldSpan].WithCapacity(4)
+	b.SetBytes(payload.Len())
+	b.Iter { =>
+		match DecodeTextRowSpansInto(sl, 3, spans) {
+			.Ok(_) => b.Keep(spans.Len())
+			.Err(_) => b.Keep(0)
+		}
+	}
+}
+
+@Bench
+fun BenchEncodeComStmtExecuteInto(b: ^testing.Bench) {
+	let params: List[MysqlValue] = [
+		MysqlValue.Int(123456789),
+		MysqlValue.Text("alice@example.com"),
+		MysqlValue.Float(19.95),
+		MysqlValue.Null,
+	]
+	let ps = params.AsSlice()
+	let out: List[U8] = List[U8].WithCapacity(128)
+	EncodeComStmtExecuteInto(out, 42u32, ps)
+	b.SetBytes(out.Len())
+	b.Iter { =>
+		out.Clear()
+		EncodeComStmtExecuteInto(out, 42u32, ps)
+		b.Keep(out.Len())
+	}
 }

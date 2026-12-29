@@ -1,6 +1,9 @@
-/// Reads a MySQL length-encoded integer (`lenenc_int`) starting at `pos`, returning `(value, nextPos)`.
-pub fun ReadLenEncInt(buf: List[U8], pos: I64) -> struct(U64, I64) ! MysqlError {
-	if pos < 0 || pos >= buf.Len() {
+/// Reads a MySQL length-encoded integer (`lenenc_int`) directly from `buf` at `pos`,
+/// returning `(value, nextPos)` with zero heap allocations.
+@Inline
+pub fun ReadLenEncIntSlice(buf: Slice[U8], pos: I64) -> struct(U64, I64) ! MysqlError {
+	let n = buf.Len()
+	if pos < 0 || pos >= n {
 		return .Err(MysqlError.New(.Protocol, "mysql: wire: unexpected EOF reading lenenc_int"))
 	}
 	let first = buf[pos]
@@ -8,18 +11,30 @@ pub fun ReadLenEncInt(buf: List[U8], pos: I64) -> struct(U64, I64) ! MysqlError 
 		return .Ok(.(first as U64, pos + 1))
 	}
 	if first == 0xFC as U8 {
-		let v = try ReadU16Le(buf, pos + 1)
-		return .Ok(.(v as U64, pos + 3))
+		if n - (pos + 1) < 2 {
+			return .Err(MysqlError.New(.Protocol, "mysql: wire: unexpected EOF reading U16"))
+		}
+		return .Ok(.(ReadU16LeRaw(buf, pos + 1) as U64, pos + 3))
 	}
 	if first == 0xFD as U8 {
-		let v = try ReadU24Le(buf, pos + 1)
-		return .Ok(.(v as U64, pos + 4))
+		if n - (pos + 1) < 3 {
+			return .Err(MysqlError.New(.Protocol, "mysql: wire: unexpected EOF reading U24"))
+		}
+		return .Ok(.(ReadU24LeRaw(buf, pos + 1) as U64, pos + 4))
 	}
 	if first == 0xFE as U8 {
-		let v = try ReadU64Le(buf, pos + 1)
-		return .Ok(.(v, pos + 9))
+		if n - (pos + 1) < 8 {
+			return .Err(MysqlError.New(.Protocol, "mysql: wire: unexpected EOF reading U64"))
+		}
+		return .Ok(.(ReadU64LeRaw(buf, pos + 1), pos + 9))
 	}
 	.Err(MysqlError.New(.Protocol, "mysql: wire: invalid lenenc_int prefix byte"))
+}
+
+/// Reads a MySQL length-encoded integer (`lenenc_int`) starting at `pos`, returning `(value, nextPos)`.
+@Inline
+pub fun ReadLenEncInt(buf: List[U8], pos: I64) -> struct(U64, I64) ! MysqlError {
+	ReadLenEncIntSlice(buf.AsSlice(), pos)
 }
 
 /// Appends a length-encoded byte sequence (`lenenc_str`) to `out`.
@@ -38,20 +53,42 @@ pub fun WriteLenEncString(out: List[U8], s: String) {
 	}
 }
 
-/// Reads a length-encoded byte span (`lenenc_str`) at `pos`, returning `(dataStart, dataEnd, nextPos)`
-/// with zero heap allocation and overflow-safe subtraction bounds.
-fun ReadLenEncRange(buf: List[U8], pos: I64) -> struct(I64, I64, I64) ! MysqlError {
-	let lenRes = try ReadLenEncInt(buf, pos)
+/// Reads a length-encoded byte span (`lenenc_str`) directly from `buf` at `pos`, returning
+/// `(dataStart, dataLen, nextPos)` with zero heap allocation and overflow-safe bounds checks.
+@Inline
+pub fun ReadLenEncSpan(buf: Slice[U8], pos: I64) -> struct(I64, I64, I64) ! MysqlError {
+	let blen = buf.Len()
+	if pos < 0 || pos >= blen {
+		return .Err(MysqlError.New(.Protocol, "mysql: wire: unexpected EOF reading lenenc_int"))
+	}
+	let first = buf[pos]
+	if first < 0xFB as U8 {
+		let n = first as I64
+		let dataStart = pos + 1
+		if blen - dataStart < n {
+			return .Err(MysqlError.New(.Protocol, "mysql: wire: truncated lenenc_str payload"))
+		}
+		return .Ok(.(dataStart, n, dataStart + n))
+	}
+	let lenRes = try ReadLenEncIntSlice(buf, pos)
 	let lenU64 = lenRes.0
 	let dataStart = lenRes.1
 	if lenU64 > 0x7FFFFFFF as U64 {
 		return .Err(MysqlError.New(.LimitExceeded, "mysql: wire: lenenc_str exceeds supported buffer length"))
 	}
 	let n = lenU64 as I64
-	if buf.Len() - dataStart < n {
+	if blen - dataStart < n {
 		return .Err(MysqlError.New(.Protocol, "mysql: wire: truncated lenenc_str payload"))
 	}
-	.Ok(.(dataStart, dataStart + n, dataStart + n))
+	.Ok(.(dataStart, n, dataStart + n))
+}
+
+/// Reads a length-encoded byte span (`lenenc_str`) at `pos`, returning `(dataStart, dataEnd, nextPos)`
+/// with zero heap allocation and overflow-safe subtraction bounds.
+@Inline
+fun ReadLenEncRange(buf: List[U8], pos: I64) -> struct(I64, I64, I64) ! MysqlError {
+	let r = try ReadLenEncSpan(buf.AsSlice(), pos)
+	.Ok(.(r.0, r.0 + r.1, r.2))
 }
 
 /// Reads a length-encoded byte sequence (`lenenc_str`) at `pos`, returning `(bytes, nextPos)`.
@@ -75,26 +112,16 @@ pub fun ReadNulString(buf: List[U8], pos: I64) -> struct(String, I64) ! MysqlErr
 	if pos < 0 || pos >= n {
 		return .Err(MysqlError.New(.Protocol, "mysql: wire: unexpected EOF reading NUL-terminated string"))
 	}
-	let s = buf.AsSlice()
-	var i = pos
-	// SAFETY: `0 <= pos <= i < n == s.Len()`.
-	fixed (s) {
-		unsafe {
-			let p = s.AsPtr()
-			for i < n {
-				if *(p + i) == 0u8 {
-					let out = if i == pos {
-						""
-					} else {
-						String.FromBytes(buf[pos..i])
-					}
-					return .Ok(.(out, i + 1))
-				}
-				i += 1
-			}
-		}
+	let nulIdx = FindNulSliceSwar(buf.AsSlice(), pos)
+	if nulIdx < 0 {
+		return .Err(MysqlError.New(.Protocol, "mysql: wire: unterminated NUL string"))
 	}
-	.Err(MysqlError.New(.Protocol, "mysql: wire: unterminated NUL string"))
+	let out = if nulIdx == pos {
+		""
+	} else {
+		String.FromBytes(buf[pos..nulIdx])
+	}
+	.Ok(.(out, nulIdx + 1))
 }
 
 fun WriteNulString(out: List[U8], s: String) {
@@ -114,9 +141,10 @@ pub struct PacketFrame {
 	pub payload: List[U8]
 }
 
-/// Encodes `payload` into one or more framed MySQL packets splitting at `maxChunk` bytes
-/// (appending a trailing zero-length packet when `payload.Len()` is an exact non-zero multiple of `maxChunk`).
-pub fun EncodePacketWithMaxChunk(payload: List[U8], startSeqId: U8, maxChunk: I64) -> List[U8] {
+/// Appends framed MySQL packet(s) for `payload` into reusable buffer `out`, splitting at
+/// `maxChunk` bytes (and appending a trailing 0-byte frame when `payload.Len()` is a non-zero
+/// exact multiple of `maxChunk`). Zero allocations when `out` has sufficient capacity.
+pub fun EncodePacketWithMaxChunkInto(out: List[U8], payload: Slice[U8], startSeqId: U8, maxChunk: I64) {
 	let chunkLimit = if maxChunk <= 0 || maxChunk > MAX_PACKET_LEN {
 		MAX_PACKET_LEN
 	} else {
@@ -124,16 +152,16 @@ pub fun EncodePacketWithMaxChunk(payload: List[U8], startSeqId: U8, maxChunk: I6
 	}
 	let total = payload.Len()
 	if total == 0 {
-		let emptyOut: List[U8] = List[U8].WithCapacity(4)
-		WriteU24Le(emptyOut, 0 as U32)
-		emptyOut.Push(startSeqId)
-		return emptyOut
+		out.Reserve(4)
+		out.Push(0u8)
+		out.Push(0u8)
+		out.Push(0u8)
+		out.Push(startSeqId)
+		return
 	}
 
-	// Every payload of `total` bytes produces floor(total / chunkLimit) + 1 frames
-	// (including the trailing empty terminator for exact multiples).
 	let frameCount = total / chunkLimit + 1
-	let out: List[U8] = List[U8].WithCapacity(total + 4 * frameCount)
+	out.Reserve(total + 4 * frameCount)
 	var seq = startSeqId
 	var off: I64 = 0
 	for off < total {
@@ -145,11 +173,36 @@ pub fun EncodePacketWithMaxChunk(payload: List[U8], startSeqId: U8, maxChunk: I6
 		off += take
 		seq = (seq as I64 + 1 & 0xFF) as U8
 		if take == chunkLimit && off == total {
-			// Exact multiple of max packet size requires an empty terminator packet.
-			WriteU24Le(out, 0 as U32)
+			out.Push(0u8)
+			out.Push(0u8)
+			out.Push(0u8)
 			out.Push(seq)
 		}
 	}
+}
+
+/// Appends framed MySQL packet(s) for `payload` into reusable buffer `out` starting at
+/// `startSeqId` (splitting at `MAX_PACKET_LEN`). Zero allocations when `out` has capacity.
+pub fun EncodePacketInto(out: List[U8], payload: Slice[U8], startSeqId: U8) {
+	EncodePacketWithMaxChunkInto(out, payload, startSeqId, MAX_PACKET_LEN)
+}
+
+/// Encodes `payload` into one or more framed MySQL packets splitting at `maxChunk` bytes
+/// (appending a trailing zero-length packet when `payload.Len()` is an exact non-zero multiple of `maxChunk`).
+pub fun EncodePacketWithMaxChunk(payload: List[U8], startSeqId: U8, maxChunk: I64) -> List[U8] {
+	let chunkLimit = if maxChunk <= 0 || maxChunk > MAX_PACKET_LEN {
+		MAX_PACKET_LEN
+	} else {
+		maxChunk
+	}
+	let total = payload.Len()
+	let cap = if total == 0 {
+		4
+	} else {
+		total + 4 * (total / chunkLimit + 1)
+	}
+	let out: List[U8] = List[U8].WithCapacity(cap)
+	EncodePacketWithMaxChunkInto(out, payload.AsSlice(), startSeqId, chunkLimit)
 	out
 }
 
@@ -158,19 +211,27 @@ pub fun EncodePacket(payload: List[U8], startSeqId: U8) -> List[U8] {
 	EncodePacketWithMaxChunk(payload, startSeqId, MAX_PACKET_LEN)
 }
 
-/// Decodes a single raw 4-byte-header packet frame from `buf` at `pos`, returning `(frame, nextPos)`.
-pub fun DecodeSinglePacket(buf: List[U8], pos: I64) -> struct(PacketFrame, I64) ! MysqlError {
+/// Decodes a single 4-byte-header MySQL packet frame span from `buf` at `pos` with zero heap
+/// allocations, returning `(sequenceId, payloadStart, payloadLen, nextPos)`.
+@Inline
+pub fun DecodePacketSpan(buf: Slice[U8], pos: I64) -> struct(U8, I64, I64, I64) ! MysqlError {
 	if pos < 0 || buf.Len() - pos < 4 {
 		return .Err(MysqlError.New(.Protocol, "mysql: packet: truncated 4-byte header"))
 	}
-	let length = try ReadU24Le(buf, pos) as I64
+	let length = ReadU24LeRaw(buf, pos) as I64
 	let seqId = buf[pos + 3]
 	let dataStart = pos + 4
 	if buf.Len() - dataStart < length {
 		return .Err(MysqlError.New(.Protocol, "mysql: packet: truncated payload"))
 	}
-	let payload = SliceBytes(buf, dataStart, dataStart + length)
-	.Ok(.(PacketFrame{ sequenceId: seqId; payload: payload }, dataStart + length))
+	.Ok(.(seqId, dataStart, length, dataStart + length))
+}
+
+/// Decodes a single raw 4-byte-header packet frame from `buf` at `pos`, returning `(frame, nextPos)`.
+pub fun DecodeSinglePacket(buf: List[U8], pos: I64) -> struct(PacketFrame, I64) ! MysqlError {
+	let sp = try DecodePacketSpan(buf.AsSlice(), pos)
+	let payload = SliceBytes(buf, sp.1, sp.1 + sp.2)
+	.Ok(.(PacketFrame{ sequenceId: sp.0; payload: payload }, sp.3))
 }
 
 /// Reassembles a logical MySQL packet payload (possibly split across multiple `maxChunk`-byte frames),

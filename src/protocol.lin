@@ -196,26 +196,104 @@ fun IsBinaryColumn(col: ColumnDefinition41) -> Bool {
 	false
 }
 
-/// Decodes a MySQL text-protocol `ResultsetRow` packet according to column metadata.
-pub fun DecodeTextRow(payload: List[U8], columns: List[ColumnDefinition41]) -> List[MysqlValue] ! MysqlError {
-	let numCols = columns.Len()
-	let vals: List[MysqlValue] = List[MysqlValue].WithCapacity(numCols)
+/// Zero-allocation byte span for a single field inside a MySQL text-protocol `ResultsetRow`.
+///
+/// `len == -1` represents SQL `NULL` (`0xFB`). Otherwise the field's raw wire bytes are
+/// `payload[start..start + len]`.
+pub struct MysqlFieldSpan {
+	pub start: I64
+	pub len: I64
+}
+
+/// Decodes a MySQL text-protocol `ResultsetRow` into reusable `dst` byte spans with zero heap
+/// allocations when `dst` has capacity for `numCols`.
+///
+/// Enforces overflow-safe length bounds, `0xFB` SQL `NULL` handling, and rejects trailing bytes.
+pub fun DecodeTextRowSpansInto(payload: Slice[U8], numCols: I64, dst: List[MysqlFieldSpan]) -> Unit ! MysqlError {
+	if numCols < 0 {
+		return .Err(MysqlError.New(.Protocol, "mysql: text row: negative column count"))
+	}
+	dst.Clear()
+	if dst.Cap() < numCols {
+		dst.Reserve(numCols)
+	}
+	let plen = payload.Len()
 	var pos: I64 = 0
 	var i: I64 = 0
 	for i < numCols {
-		if pos >= payload.Len() {
+		if pos >= plen {
 			return .Err(MysqlError.New(.Protocol, "mysql: text row: unexpected end of row payload"))
 		}
-		if payload[pos] == 0xFB as U8 {
-			vals.Push(MysqlValue.Null)
+		let first = payload[pos]
+		if first < 0xFB as U8 {
+			let flen = first as I64
+			let start = pos + 1
+			if plen - start < flen {
+				return .Err(MysqlError.New(.Protocol, "mysql: wire: truncated lenenc_str payload"))
+			}
+			dst.Push(MysqlFieldSpan{ start: start; len: flen })
+			pos = start + flen
+			i += 1
+			continue
+		}
+		if first == 0xFB as U8 {
+			dst.Push(MysqlFieldSpan{ start: pos; len: -1 })
 			pos += 1
 			i += 1
 			continue
 		}
-		let rawRes = try ReadLenEncRange(payload, pos)
-		let start = rawRes.0
-		let end = rawRes.1
-		pos = rawRes.2
+		let sp = try ReadLenEncSpan(payload, pos)
+		dst.Push(MysqlFieldSpan{ start: sp.0; len: sp.1 })
+		pos = sp.2
+		i += 1
+	}
+	if pos != plen {
+		return .Err(MysqlError.New(.Protocol, "mysql: text row: unexpected trailing bytes (" + FormatI64(plen - pos) + " extra)"))
+	}
+	.Ok(.())
+}
+
+/// Decodes a MySQL text-protocol `ResultsetRow` packet into reusable `dst` according to column metadata.
+pub fun DecodeTextRowInto(
+	payload: Slice[U8],
+	columns: Slice[ColumnDefinition41],
+	dst: List[MysqlValue],
+) -> Unit ! MysqlError {
+	let numCols = columns.Len()
+	dst.Clear()
+	if dst.Cap() < numCols {
+		dst.Reserve(numCols)
+	}
+	let plen = payload.Len()
+	var pos: I64 = 0
+	var i: I64 = 0
+	for i < numCols {
+		if pos >= plen {
+			return .Err(MysqlError.New(.Protocol, "mysql: text row: unexpected end of row payload"))
+		}
+		let first = payload[pos]
+		if first == 0xFB as U8 {
+			dst.Push(MysqlValue.Null)
+			pos += 1
+			i += 1
+			continue
+		}
+		var start: I64 = 0
+		var flen: I64 = 0
+		if first < 0xFB as U8 {
+			flen = first as I64
+			start = pos + 1
+			if plen - start < flen {
+				return .Err(MysqlError.New(.Protocol, "mysql: wire: truncated lenenc_str payload"))
+			}
+			pos = start + flen
+		} else {
+			let sp = try ReadLenEncSpan(payload, pos)
+			start = sp.0
+			flen = sp.1
+			pos = sp.2
+		}
+		let end = start + flen
 		let col = columns[i]
 		let isUnsigned = (col.flags & COL_FLAG_UNSIGNED) != 0 as U16
 		let ct = col.columnType
@@ -223,18 +301,18 @@ pub fun DecodeTextRow(payload: List[U8], columns: List[ColumnDefinition41]) -> L
 		if ct == MYSQL_TYPE_TINY || ct == MYSQL_TYPE_SHORT || ct == MYSQL_TYPE_INT24 ||
 				ct == MYSQL_TYPE_LONG || ct == MYSQL_TYPE_LONGLONG || ct == MYSQL_TYPE_YEAR {
 			if isUnsigned {
-				match ParseU64Bytes(payload, start, end) {
-					.Some(u) => vals.Push(MysqlValue.Uint(u))
-					.None => vals.Push(MysqlValue.Text(if end == start {
+				match ParseU64Slice(payload, start, end) {
+					.Some(u) => dst.Push(MysqlValue.Uint(u))
+					.None => dst.Push(MysqlValue.Text(if end == start {
 						""
 					} else {
 						String.FromBytes(payload[start..end])
 					}))
 				}
 			} else {
-				match ParseI64Bytes(payload, start, end) {
-					.Some(v) => vals.Push(MysqlValue.Int(v))
-					.None => vals.Push(MysqlValue.Text(if end == start {
+				match ParseI64Slice(payload, start, end) {
+					.Some(v) => dst.Push(MysqlValue.Int(v))
+					.None => dst.Push(MysqlValue.Text(if end == start {
 						""
 					} else {
 						String.FromBytes(payload[start..end])
@@ -242,18 +320,22 @@ pub fun DecodeTextRow(payload: List[U8], columns: List[ColumnDefinition41]) -> L
 				}
 			}
 		} else if ct == MYSQL_TYPE_FLOAT || ct == MYSQL_TYPE_DOUBLE {
-			match ParseF64Bytes(payload, start, end) {
-				.Some(f) => vals.Push(MysqlValue.Float(f))
-				.None => vals.Push(MysqlValue.Text(if end == start {
+			match ParseF64Slice(payload, start, end) {
+				.Some(f) => dst.Push(MysqlValue.Float(f))
+				.None => dst.Push(MysqlValue.Text(if end == start {
 					""
 				} else {
 					String.FromBytes(payload[start..end])
 				}))
 			}
 		} else if IsBinaryColumn(col) {
-			vals.Push(MysqlValue.Bytes(SliceBytes(payload, start, end)))
+			let out = List[U8].WithCapacity(flen)
+			if flen > 0 {
+				out.AppendSlice(payload[start..end])
+			}
+			dst.Push(MysqlValue.Bytes(out))
 		} else {
-			vals.Push(MysqlValue.Text(if end == start {
+			dst.Push(MysqlValue.Text(if end == start {
 				""
 			} else {
 				String.FromBytes(payload[start..end])
@@ -261,6 +343,13 @@ pub fun DecodeTextRow(payload: List[U8], columns: List[ColumnDefinition41]) -> L
 		}
 		i += 1
 	}
+	.Ok(.())
+}
+
+/// Decodes a MySQL text-protocol `ResultsetRow` packet according to column metadata.
+pub fun DecodeTextRow(payload: List[U8], columns: List[ColumnDefinition41]) -> List[MysqlValue] ! MysqlError {
+	let vals: List[MysqlValue] = List[MysqlValue].WithCapacity(columns.Len())
+	try DecodeTextRowInto(payload.AsSlice(), columns.AsSlice(), vals)
 	.Ok(vals)
 }
 
@@ -460,13 +549,19 @@ pub fun DecodeBinaryRow(payload: List[U8], columns: List[ColumnDefinition41]) ->
 	.Ok(vals)
 }
 
-/// Encodes a `COM_QUERY` (`0x03`) command payload.
-pub fun EncodeComQuery(sql: String) -> List[U8] {
-	let out: List[U8] = List[U8].WithCapacity(1 + sql.Len())
+/// Appends a `COM_QUERY` (`0x03`) command payload into reusable buffer `out` with zero allocations.
+pub fun EncodeComQueryInto(out: List[U8], sql: String) {
+	out.Reserve(1 + sql.Len())
 	out.Push(COM_QUERY)
 	if sql.Len() > 0 {
 		out.AppendSlice(sql.Bytes())
 	}
+}
+
+/// Encodes a `COM_QUERY` (`0x03`) command payload.
+pub fun EncodeComQuery(sql: String) -> List[U8] {
+	let out: List[U8] = List[U8].WithCapacity(1 + sql.Len())
+	EncodeComQueryInto(out, sql)
 	out
 }
 

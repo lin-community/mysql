@@ -127,6 +127,7 @@ pub const CACHING_SHA2_PERFORM_FULL_AUTH: U8 = 0x04 as U8
 
 /// Reinterprets an IEEE-754 `F64` as its raw 64-bit unsigned integer bit pattern.
 @Inline
+@NoGC
 pub fun F64ToBits(v: F64) -> U64 {
 	unsafe {
 		mem.BitCast[U64, F64](v)
@@ -135,6 +136,7 @@ pub fun F64ToBits(v: F64) -> U64 {
 
 /// Reinterprets a raw 64-bit unsigned integer bit pattern as an IEEE-754 `F64`.
 @Inline
+@NoGC
 pub fun F64FromBits(bits: U64) -> F64 {
 	unsafe {
 		mem.BitCast[F64, U64](bits)
@@ -211,15 +213,85 @@ fun AsciiLower(s: String) -> String {
 	sb.Build()
 }
 
-fun HasNulByte(s: String) -> Bool {
-	var i: I64 = 0
-	for i < s.Len() {
-		if s.ByteAt(i) == 0u8 {
-			return true
+@When(BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64)
+@NoGC
+fun FindNulSliceSwarLong(s: Slice[U8], start: I64) -> I64 {
+	let n = s.Len()
+	var i = start
+	fixed (s) {
+		// SAFETY: loop guard `i + 8 <= n == s.Len()` guarantees 8 readable bytes at `p + i`.
+		unsafe {
+			let p = s.AsPtr()
+			let loMask: U64 = 0x0101010101010101u64
+			let hiMask: U64 = 0x8080808080808080u64
+			for i + 8 <= n {
+				let w = mem.ReadUnaligned[U64]((p + i) as *U64)
+				if (w - loMask & ~w & hiMask) != 0u64 {
+					var k = i
+					let end = i + 8
+					for k < end {
+						if *(p + k) == 0u8 {
+							return k
+						}
+						k += 1
+					}
+				}
+				i += 8
+			}
+		}
+	}
+	for i < n {
+		if s[i] == 0u8 {
+			return i
 		}
 		i += 1
 	}
-	false
+	-1
+}
+
+@When(BuildTarget.ARCH != .X86_64 && BuildTarget.ARCH != .AArch64)
+@NoGC
+fun FindNulSliceSwarLong(s: Slice[U8], start: I64) -> I64 {
+	let n = s.Len()
+	var i = start
+	for i < n {
+		if s[i] == 0u8 {
+			return i
+		}
+		i += 1
+	}
+	-1
+}
+
+@NoGC
+fun FindNulSliceSwar(s: Slice[U8], start: I64) -> I64 {
+	let n = s.Len()
+	if start < 0 || start >= n {
+		return -1
+	}
+	var i = start
+	// Check first 8 bytes scalar to avoid GC-pin overhead on short strings (e.g. server versions, plugin names).
+	let shortEnd = if start + 8 < n { start + 8 } else { n }
+	for i < shortEnd {
+		if s[i] == 0u8 {
+			return i
+		}
+		i += 1
+	}
+	if n - i >= 8 {
+		return FindNulSliceSwarLong(s, i)
+	}
+	for i < n {
+		if s[i] == 0u8 {
+			return i
+		}
+		i += 1
+	}
+	-1
+}
+
+fun HasNulByte(s: String) -> Bool {
+	FindNulSliceSwar(s.Bytes(), 0) >= 0
 }
 
 /// Compares two ASCII strings case-insensitively without allocating.
@@ -323,6 +395,7 @@ pub fun ParseI64String(s: String) -> ?I64 {
 	.Some(acc as I64)
 }
 
+@NoGC
 fun Pow10F64(exp: I64) -> F64 {
 	var e = exp
 	var base = 10.0
@@ -494,7 +567,8 @@ fun FormatPadDigits(v: I64, width: I64) -> String {
 }
 
 /// Parses a base-10 unsigned 64-bit integer directly from `buf[start..end]` without allocating.
-fun ParseU64Bytes(buf: List[U8], start: I64, end: I64) -> ?U64 {
+@NoGC
+fun ParseU64Slice(buf: Slice[U8], start: I64, end: I64) -> ?U64 {
 	if start < 0 || end < start || end > buf.Len() {
 		return .None
 	}
@@ -544,8 +618,14 @@ fun ParseU64Bytes(buf: List[U8], start: I64, end: I64) -> ?U64 {
 	.Some(acc)
 }
 
+/// Parses a base-10 unsigned 64-bit integer directly from `buf[start..end]` without allocating.
+fun ParseU64Bytes(buf: List[U8], start: I64, end: I64) -> ?U64 {
+	ParseU64Slice(buf.AsSlice(), start, end)
+}
+
 /// Parses a base-10 signed 64-bit integer (including `I64_MIN`) directly from `buf[start..end]`.
-fun ParseI64Bytes(buf: List[U8], start: I64, end: I64) -> ?I64 {
+@NoGC
+fun ParseI64Slice(buf: Slice[U8], start: I64, end: I64) -> ?I64 {
 	if start < 0 || end < start || end > buf.Len() {
 		return .None
 	}
@@ -611,8 +691,14 @@ fun ParseI64Bytes(buf: List[U8], start: I64, end: I64) -> ?I64 {
 	.Some(acc as I64)
 }
 
+/// Parses a base-10 signed 64-bit integer (including `I64_MIN`) directly from `buf[start..end]`.
+fun ParseI64Bytes(buf: List[U8], start: I64, end: I64) -> ?I64 {
+	ParseI64Slice(buf.AsSlice(), start, end)
+}
+
 /// Parses a base-10 floating-point number directly from `buf[start..end]` without allocating.
-fun ParseF64Bytes(buf: List[U8], start: I64, end: I64) -> ?F64 {
+@NoGC
+fun ParseF64Slice(buf: Slice[U8], start: I64, end: I64) -> ?F64 {
 	if start < 0 || end < start || end > buf.Len() {
 		return .None
 	}
@@ -744,147 +830,144 @@ fun ParseF64Bytes(buf: List[U8], start: I64, end: I64) -> ?F64 {
 	.Some(val)
 }
 
+/// Parses a base-10 floating-point number directly from `buf[start..end]` without allocating.
+fun ParseF64Bytes(buf: List[U8], start: I64, end: I64) -> ?F64 {
+	ParseF64Slice(buf.AsSlice(), start, end)
+}
+
 // ============================================================================
 // Low-Level Little-Endian & Length-Encoded Wire Primitives
 // ============================================================================
 
+@Inline
+@NoGC
+fun ReadU16LeRaw(s: Slice[U8], pos: I64) -> U16 {
+	(s[pos] as U16) | ((s[pos + 1] as U16) << 8u16)
+}
+
+@Inline
+@NoGC
+fun ReadU24LeRaw(s: Slice[U8], pos: I64) -> U32 {
+	(s[pos] as U32) | ((s[pos + 1] as U32) << 8u32) | ((s[pos + 2] as U32) << 16u32)
+}
+
+@Inline
+@NoGC
+fun ReadU32LeRaw(s: Slice[U8], pos: I64) -> U32 {
+	(s[pos] as U32) | ((s[pos + 1] as U32) << 8u32) | ((s[pos + 2] as U32) << 16u32) | ((s[pos + 3] as U32) << 24u32)
+}
+
+@Inline
+@NoGC
+fun ReadU64LeRaw(s: Slice[U8], pos: I64) -> U64 {
+	let lo = ReadU32LeRaw(s, pos) as U64
+	let hi = ReadU32LeRaw(s, pos + 4) as U64
+	lo | (hi << 32u64)
+}
+
 /// Appends a 16-bit unsigned little-endian integer to `out`.
+@Inline
 pub fun WriteU16Le(out: List[U8], v: U16) {
-	let old = out.Len()
 	out.Reserve(2)
-	// SAFETY: Reserve(2) guarantees capacity >= old + 2; both bytes are overwritten immediately.
-	unsafe {
-		out.SetLen(old + 2)
-	}
-	let s = out.AsSlice()
-	fixed (s) {
-		unsafe {
-			mem.WriteUnaligned[U16]((s.AsPtr() + old) as *U16, v)
-		}
-	}
+	out.Push((v & 0xFFu16) as U8)
+	out.Push((v >> 8u16) as U8)
 }
 
 /// Appends a 24-bit unsigned little-endian integer to `out`.
+@Inline
 pub fun WriteU24Le(out: List[U8], v: U32) {
-	let old = out.Len()
 	out.Reserve(3)
-	// SAFETY: Reserve(3) guarantees capacity >= old + 3; all 3 bytes are overwritten immediately.
-	unsafe {
-		out.SetLen(old + 3)
-	}
-	let s = out.AsSlice()
-	fixed (s) {
-		unsafe {
-			let p = s.AsPtr() + old
-			*p = (v & 0xFFu32) as U8
-			*(p + 1) = ((v >> 8u32) & 0xFFu32) as U8
-			*(p + 2) = ((v >> 16u32) & 0xFFu32) as U8
-		}
-	}
+	out.Push((v & 0xFFu32) as U8)
+	out.Push(((v >> 8u32) & 0xFFu32) as U8)
+	out.Push(((v >> 16u32) & 0xFFu32) as U8)
 }
 
 /// Appends a 32-bit unsigned little-endian integer to `out`.
+@Inline
 pub fun WriteU32Le(out: List[U8], v: U32) {
-	let old = out.Len()
 	out.Reserve(4)
-	// SAFETY: Reserve(4) guarantees capacity >= old + 4; all 4 bytes are overwritten immediately.
-	unsafe {
-		out.SetLen(old + 4)
-	}
-	let s = out.AsSlice()
-	fixed (s) {
-		unsafe {
-			mem.WriteUnaligned[U32]((s.AsPtr() + old) as *U32, v)
-		}
-	}
+	out.Push((v & 0xFFu32) as U8)
+	out.Push(((v >> 8u32) & 0xFFu32) as U8)
+	out.Push(((v >> 16u32) & 0xFFu32) as U8)
+	out.Push(((v >> 24u32) & 0xFFu32) as U8)
 }
 
 /// Appends a 64-bit unsigned little-endian integer to `out`.
+@Inline
 pub fun WriteU64Le(out: List[U8], v: U64) {
-	let old = out.Len()
 	out.Reserve(8)
-	// SAFETY: Reserve(8) guarantees capacity >= old + 8; all 8 bytes are overwritten immediately.
-	unsafe {
-		out.SetLen(old + 8)
-	}
-	let s = out.AsSlice()
-	fixed (s) {
-		unsafe {
-			mem.WriteUnaligned[U64]((s.AsPtr() + old) as *U64, v)
-		}
-	}
+	out.Push((v & 0xFFu64) as U8)
+	out.Push(((v >> 8u64) & 0xFFu64) as U8)
+	out.Push(((v >> 16u64) & 0xFFu64) as U8)
+	out.Push(((v >> 24u64) & 0xFFu64) as U8)
+	out.Push(((v >> 32u64) & 0xFFu64) as U8)
+	out.Push(((v >> 40u64) & 0xFFu64) as U8)
+	out.Push(((v >> 48u64) & 0xFFu64) as U8)
+	out.Push(((v >> 56u64) & 0xFFu64) as U8)
 }
 
 /// Reads a 16-bit unsigned little-endian integer from `buf` at `pos`.
+@Inline
 pub fun ReadU16Le(buf: List[U8], pos: I64) -> U16 ! MysqlError {
 	if pos < 0 || buf.Len() - pos < 2 {
 		return .Err(MysqlError.New(.Protocol, "mysql: wire: unexpected EOF reading U16"))
 	}
-	let s = buf.AsSlice()
-	// SAFETY: overflow-safe subtraction check above guarantees 2 readable bytes at `pos`.
-	fixed (s) {
-		unsafe {
-			.Ok(mem.ReadUnaligned[U16]((s.AsPtr() + pos) as *U16))
-		}
-	}
+	.Ok(ReadU16LeRaw(buf.AsSlice(), pos))
 }
 
 /// Reads a 24-bit unsigned little-endian integer from `buf` at `pos`.
+@Inline
 pub fun ReadU24Le(buf: List[U8], pos: I64) -> U32 ! MysqlError {
 	if pos < 0 || buf.Len() - pos < 3 {
 		return .Err(MysqlError.New(.Protocol, "mysql: wire: unexpected EOF reading U24"))
 	}
-	let s = buf.AsSlice()
-	// SAFETY: overflow-safe subtraction check above guarantees 3 readable bytes at `pos`.
-	fixed (s) {
-		unsafe {
-			let p = s.AsPtr() + pos
-			let v = (*p as U32) | ((*(p + 1) as U32) << 8u32) | ((*(p + 2) as U32) << 16u32)
-			.Ok(v)
-		}
-	}
+	.Ok(ReadU24LeRaw(buf.AsSlice(), pos))
 }
 
 /// Reads a 32-bit unsigned little-endian integer from `buf` at `pos`.
+@Inline
 pub fun ReadU32Le(buf: List[U8], pos: I64) -> U32 ! MysqlError {
 	if pos < 0 || buf.Len() - pos < 4 {
 		return .Err(MysqlError.New(.Protocol, "mysql: wire: unexpected EOF reading U32"))
 	}
-	let s = buf.AsSlice()
-	// SAFETY: overflow-safe subtraction check above guarantees 4 readable bytes at `pos`.
-	fixed (s) {
-		unsafe {
-			.Ok(mem.ReadUnaligned[U32]((s.AsPtr() + pos) as *U32))
-		}
-	}
+	.Ok(ReadU32LeRaw(buf.AsSlice(), pos))
 }
 
 /// Reads a 64-bit unsigned little-endian integer from `buf` at `pos`.
+@Inline
 pub fun ReadU64Le(buf: List[U8], pos: I64) -> U64 ! MysqlError {
 	if pos < 0 || buf.Len() - pos < 8 {
 		return .Err(MysqlError.New(.Protocol, "mysql: wire: unexpected EOF reading U64"))
 	}
-	let s = buf.AsSlice()
-	// SAFETY: overflow-safe subtraction check above guarantees 8 readable bytes at `pos`.
-	fixed (s) {
-		unsafe {
-			.Ok(mem.ReadUnaligned[U64]((s.AsPtr() + pos) as *U64))
-		}
-	}
+	.Ok(ReadU64LeRaw(buf.AsSlice(), pos))
 }
 
 /// Appends a MySQL length-encoded integer (`lenenc_int`) to `out`.
+@Inline
 pub fun WriteLenEncInt(out: List[U8], v: U64) {
 	if v < 251 as U64 {
 		out.Push(v as U8)
 	} else if v < 65536 as U64 {
+		out.Reserve(3)
 		out.Push(0xFC as U8)
-		WriteU16Le(out, v as U16)
+		out.Push((v & 0xFFu64) as U8)
+		out.Push(((v >> 8u64) & 0xFFu64) as U8)
 	} else if v < 16777216 as U64 {
+		out.Reserve(4)
 		out.Push(0xFD as U8)
-		WriteU24Le(out, v as U32)
+		out.Push((v & 0xFFu64) as U8)
+		out.Push(((v >> 8u64) & 0xFFu64) as U8)
+		out.Push(((v >> 16u64) & 0xFFu64) as U8)
 	} else {
+		out.Reserve(9)
 		out.Push(0xFE as U8)
-		WriteU64Le(out, v)
+		out.Push((v & 0xFFu64) as U8)
+		out.Push(((v >> 8u64) & 0xFFu64) as U8)
+		out.Push(((v >> 16u64) & 0xFFu64) as U8)
+		out.Push(((v >> 24u64) & 0xFFu64) as U8)
+		out.Push(((v >> 32u64) & 0xFFu64) as U8)
+		out.Push(((v >> 40u64) & 0xFFu64) as U8)
+		out.Push(((v >> 48u64) & 0xFFu64) as U8)
+		out.Push(((v >> 56u64) & 0xFFu64) as U8)
 	}
 }

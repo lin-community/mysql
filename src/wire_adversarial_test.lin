@@ -234,3 +234,80 @@ fun TestMysqlSequenceIdWrappingAndMismatchRejection(t: ^testing.Test) {
 		.Err(e) => t.Equal(e.kind, MysqlErrorKind.Protocol, "sequence mismatch -> Protocol error")
 	}
 }
+
+@Test
+fun TestMysqlZeroAllocSpansAndIntoCodecs(t: ^testing.Test) {
+	// 1. SWAR NUL scan across short (0..8B), SWAR-aligned (8/16/24/32B), and unaligned lengths.
+	for n in [0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63] {
+		let raw: List[U8] = []
+		var k: I64 = 0
+		for k < n {
+			raw.Push((b'a' + (k % 26) as U8) as U8)
+			k += 1
+		}
+		raw.Push(0u8)
+		raw.Push(b'Z')
+		let s = t.AssertOk(ReadNulString(raw, 0))
+		t.Equal(s.0.Len(), n, "ReadNulString length mismatch")
+		t.Equal(s.1, n + 1, "ReadNulString nextPos mismatch")
+		t.Assert(!HasNulByte(s.0), "clean string must not report NUL")
+		t.Assert(HasNulByte(s.0 + "\0tail"), "embedded NUL must be detected")
+	}
+	t.Assert(ReadNulString([b'a', b'b', b'c', b'd', b'e', b'f', b'g', b'h', b'i', b'j'], 0).IsErr())
+
+	// 2. EncodePacketInto + DecodePacketSpan zero-alloc round-trip & truncation fail-closed.
+	let wireBuf: List[U8] = List[U8].WithCapacity(128)
+	let payload = StringToBytes("SELECT 1, 'hello', 3.14")
+	EncodePacketInto(wireBuf, payload.AsSlice(), 7u8)
+	let sp = t.AssertOk(DecodePacketSpan(wireBuf.AsSlice(), 0))
+	t.Equal(sp.0, 7u8, "seqId")
+	t.Equal(sp.1, 4, "payloadStart")
+	t.Equal(sp.2, payload.Len(), "payloadLen")
+	t.Equal(sp.3, 4 + payload.Len(), "nextPos")
+	t.Assert(wireBuf[sp.1..sp.1 + sp.2] == payload.AsSlice(), "decoded span bytes mismatch")
+	t.Assert(DecodePacketSpan(wireBuf[0..3], 0).IsErr(), "truncated 3B header must fail")
+	t.Assert(DecodePacketSpan(wireBuf[0..wireBuf.Len() - 1], 0).IsErr(), "truncated payload must fail")
+
+	// 3. DecodeTextRowSpansInto + DecodeTextRowInto reuse & fail-closed checks.
+	let rowWire: List[U8] = []
+	WriteLenEncString(rowWire, "42")
+	rowWire.Push(0xFBu8) // SQL NULL
+	WriteLenEncString(rowWire, "alice@example.com")
+	WriteLenEncString(rowWire, "-19.5")
+
+	let spans: List[MysqlFieldSpan] = List[MysqlFieldSpan].WithCapacity(4)
+	t.AssertOk(DecodeTextRowSpansInto(rowWire.AsSlice(), 4, spans))
+	t.Equal(spans.Len(), 4)
+	t.Equal(spans[0].len, 2)
+	t.Equal(String.FromBytes(rowWire[spans[0].start..spans[0].start + spans[0].len]), "42")
+	t.Equal(spans[1].len, -1, "0xFB must decode to len == -1 NULL span")
+	t.Equal(String.FromBytes(rowWire[spans[2].start..spans[2].start + spans[2].len]), "alice@example.com")
+	t.Equal(String.FromBytes(rowWire[spans[3].start..spans[3].start + spans[3].len]), "-19.5")
+
+	// Trailing bytes and negative column count must fail closed.
+	let trailing = SliceBytes(rowWire, 0, rowWire.Len())
+	trailing.Push(0x00u8)
+	t.Assert(DecodeTextRowSpansInto(trailing.AsSlice(), 4, spans).IsErr(), "trailing byte must fail")
+	t.Assert(DecodeTextRowSpansInto(rowWire.AsSlice(), -1, spans).IsErr(), "negative numCols must fail")
+	t.Assert(DecodeTextRowSpansInto(rowWire.AsSlice(), 5, spans).IsErr(), "missing column must fail")
+
+	// Allocation-bomb lenenc_str in ReadLenEncSpan / DecodeTextRowSpansInto fails closed with LimitExceeded.
+	let bomb: List[U8] = [0xFEu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+	match DecodeTextRowSpansInto(bomb.AsSlice(), 1, spans) {
+		.Ok(_) => t.Fail("expected bomb to fail")
+		.Err(e) => t.Equal(e.kind, MysqlErrorKind.LimitExceeded)
+	}
+
+	// 4. EncodeComQueryInto & EncodeComStmtExecuteInto match allocating variants byte-for-byte.
+	let qInto: List[U8] = List[U8].WithCapacity(64)
+	EncodeComQueryInto(qInto, "SELECT id FROM users WHERE id = 1")
+	t.Assert(qInto.AsSlice() == EncodeComQuery("SELECT id FROM users WHERE id = 1").AsSlice())
+
+	let params: List[MysqlValue] = [
+		MysqlValue.Int(1001), MysqlValue.Null, MysqlValue.Text("lin-mysql"),
+		MysqlValue.Float(99.25), MysqlValue.Bool(true),
+	]
+	let stmtInto: List[U8] = List[U8].WithCapacity(128)
+	EncodeComStmtExecuteInto(stmtInto, 7u32, params.AsSlice())
+	t.Assert(stmtInto.AsSlice() == EncodeComStmtExecute(7u32, params).AsSlice())
+}

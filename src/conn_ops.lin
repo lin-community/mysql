@@ -34,6 +34,10 @@ def MysqlConn {
 	}
 
 	fun SendPayload(var self, payload: List[U8], startSeq: U8) -> U8 ! MysqlError {
+		self.SendPayloadSlice(payload.AsSlice(), startSeq)
+	}
+
+	fun SendPayloadSlice(var self, payload: Slice[U8], startSeq: U8) -> U8 ! MysqlError {
 		let total = payload.Len()
 		var seq = startSeq
 		var chunks: I64 = 0
@@ -103,7 +107,7 @@ def MysqlConn {
 	fun ResetRxBuf(var self) {
 		// Keep a moderately sized buffer for reuse, but release memory retained after
 		// a large result packet instead of pinning it for the connection's lifetime.
-		if self.rxBuf.Len() > RX_RECV_CHUNK_SIZE * 4 {
+		if self.rxBuf.Cap() > RX_RECV_CHUNK_SIZE * 4 {
 			self.rxBuf = List[U8].WithCapacity(RX_RECV_CHUNK_SIZE)
 		} else {
 			self.rxBuf.Clear()
@@ -121,55 +125,77 @@ def MysqlConn {
 			return
 		}
 		// Only reclaim a consumed head once it is meaningful: either past the fixed
-		// threshold or at least half of the buffered data. Unread tail is moved with
-		// one bulk AppendSlice copy into a right-sized buffer.
+		// threshold or at least half of the buffered data. Shift unread tail down to
+		// index 0 in-place with zero heap allocation.
 		if self.rxPos >= RX_COMPACT_THRESHOLD || self.rxPos * 2 >= len {
-			let remaining = len - self.rxPos
-			let compacted: List[U8] = List[U8].WithCapacity(remaining + RX_RECV_CHUNK_SIZE)
-			compacted.AppendSlice(self.rxBuf[self.rxPos..len])
-			self.rxBuf = compacted
+			let pos = self.rxPos
+			let rem = len - pos
+			fixed (self.rxBuf) {
+				// SAFETY: `pos > 0` and `rem == len - pos > 0`, so `i < pos + i < len <= cap`;
+				// forward copy shifts unread bytes down to index 0 in-place without allocating.
+				unsafe {
+					let p = self.rxBuf.AsPtr()
+					var i: I64 = 0
+					for i < rem {
+						p[i] = p[pos + i]
+						i += 1
+					}
+					self.rxBuf.SetLen(rem)
+				}
+			}
 			self.rxPos = 0
 		}
+	}
+
+	fun EnsureRxBytes(var self, n: I64) -> Unit ! MysqlError {
+		if n <= 0 || self.rxBuf.Len() - self.rxPos >= n {
+			return .Ok(.())
+		}
+		self.CompactRxBufIfNeeded()
+		let stillNeed = n - (self.rxBuf.Len() - self.rxPos)
+		if stillNeed > 0 {
+			// Reserve the whole remaining read once so large packets grow the
+			// receive buffer once instead of through repeated doubling copies.
+			let reserveAmt = if stillNeed < RX_RECV_CHUNK_SIZE {
+				RX_RECV_CHUNK_SIZE
+			} else {
+				stillNeed
+			}
+			self.rxBuf.Reserve(reserveAmt)
+		}
+		for self.rxBuf.Len() - self.rxPos < n {
+			let limit = n - (self.rxBuf.Len() - self.rxPos)
+			let maxRead = if limit < RX_RECV_CHUNK_SIZE {
+				RX_RECV_CHUNK_SIZE
+			} else {
+				limit
+			}
+			match self.stream.ReadInto(self.rxBuf, maxRead) {
+				.Ok(got) => {
+					if got == 0 {
+						return .Err(MysqlError.New(.Closed, "mysql: unexpected EOF from server"))
+					}
+				}
+				.Err(e) => {
+					let kind = if e.kind == io.IoErrorKind.TimedOut {
+						MysqlErrorKind.Timeout
+					} else {
+						MysqlErrorKind.Io
+					}
+					return .Err(MysqlError.New(kind, "mysql: tcp recv error: " + e.ToString()))
+				}
+			}
+		}
+		.Ok(.())
 	}
 
 	fun ReadExact(var self, n: I64) -> List[U8] ! MysqlError {
 		if n <= 0 {
 			return .Ok(List[U8].WithCapacity(0))
 		}
-		if self.rxBuf.Len() - self.rxPos < n {
-			self.CompactRxBufIfNeeded()
-			let stillNeed = n - (self.rxBuf.Len() - self.rxPos)
-			if stillNeed > 0 {
-				// Reserve the whole remaining read once so large packets grow the
-				// receive buffer once instead of through repeated doubling copies.
-				self.rxBuf.Reserve(stillNeed)
-			}
-			for self.rxBuf.Len() - self.rxPos < n {
-				let limit = n - (self.rxBuf.Len() - self.rxPos)
-				let maxRead = if limit < RX_RECV_CHUNK_SIZE {
-					limit
-				} else {
-					RX_RECV_CHUNK_SIZE
-				}
-				match self.stream.ReadInto(self.rxBuf, maxRead) {
-					.Ok(got) => {
-						if got == 0 {
-							return .Err(MysqlError.New(.Closed, "mysql: unexpected EOF from server"))
-						}
-					}
-					.Err(e) => {
-						let kind = if e.kind == io.IoErrorKind.TimedOut {
-							MysqlErrorKind.Timeout
-						} else {
-							MysqlErrorKind.Io
-						}
-						return .Err(MysqlError.New(kind, "mysql: tcp recv error: " + e.ToString()))
-					}
-				}
-			}
-		}
-		// Fast path: exact full-buffer consumption returns the buffer without copying.
-		if self.rxPos == 0 && n == self.rxBuf.Len() {
+		try self.EnsureRxBytes(n)
+		// Fast path: exact full-buffer consumption returns the buffer without copying when large.
+		if self.rxPos == 0 && n == self.rxBuf.Len() && n >= 1024 {
 			let out = self.rxBuf
 			self.rxBuf = List[U8].WithCapacity(RX_RECV_CHUNK_SIZE)
 			self.rxPos = 0
@@ -203,9 +229,14 @@ def MysqlConn {
 		var haveFirst = false
 		var lastSeq: U8 = 0 as U8
 		for {
-			let hdr = try self.ReadExact(4)
-			let len = (hdr[0] as I64) | ((hdr[1] as I64) << 8) | ((hdr[2] as I64) << 16)
-			let gotSeq = hdr[3]
+			try self.EnsureRxBytes(4)
+			let p = self.rxPos
+			let len = (self.rxBuf[p] as I64) | ((self.rxBuf[p + 1] as I64) << 8) | ((self.rxBuf[p + 2] as I64) << 16)
+			let gotSeq = self.rxBuf[p + 3]
+			self.rxPos = p + 4
+			if self.rxPos >= self.rxBuf.Len() {
+				self.ResetRxBuf()
+			}
 			if gotSeq != self.nextSeq {
 				self.closed = true
 				self.stream.Close()
