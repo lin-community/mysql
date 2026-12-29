@@ -1,10 +1,12 @@
 # mysql
 
-Pure-Lin MySQL wire protocol client (v10 / 4.1+ / 8.0 / 8.4) with a unified `Plain | Tls` transport (`CLIENT_SSL` TLS 1.3), `mysql_native_password`, `caching_sha2_password` (fast-auth and pure-Lin RSA-OAEP-SHA1 full-auth), binary prepared statements, transactions, and connection pooling for the [Lin](https://github.com/linlang-dev/lin) programming language.
+English | [简体中文](README.zh-CN.md)
+
+Pure-Lin MySQL wire protocol client (v10 / 4.1+ / 8.0 / 8.4) with a unified `Plain | Tls` transport (`CLIENT_SSL` TLS 1.3), `mysql_native_password`, `caching_sha2_password` (fast-auth and pure-Lin RSA-OAEP-SHA1 full-auth), binary prepared statements, transactions, connection pooling, and a `lin-community/db` driver adapter for the [Lin](https://github.com/linlang-dev/lin) programming language.
 
 ## Features
 
-- **100% `[pure]` with pure-Lin TLS 1.3 & `lin-community/db` Adapter**: No C bindings, no `std.ffi`, no `@Extern`/`@Link`. Only pure-Lin dependencies are `lin-community/db` and `lin-community/tls`. Target-independent wire codec, cryptography, and `db` value conversions (`src/protocol.lin`, `src/auth.lin`, `src/db_adapter.lin`) with networked client and pool guarded by `@file:When(BuildTarget.HAS_NET)`.
+- **100% `[pure]` with pure-Lin TLS 1.3 & `lin-community/db` Adapter**: No C bindings, no `std.ffi`, no `@Extern`/`@Link`. Only pure-Lin dependencies are `lin-community/db` (`>=0.2.0`) and `lin-community/tls` (`>=0.5.0`). Target-independent wire codec, cryptography, and `db` value conversions (`src/protocol.lin`, `src/auth.lin`, `src/db_adapter.lin`) with networked client and pool guarded by `@file:When(BuildTarget.HAS_NET)`.
 - **Unified `Plain | Tls` transport (`CLIENT_SSL`)**: `MysqlConfig.tlsEnabled = true` negotiates MySQL `CLIENT_SSL` (SSLRequest + TLS 1.3 handshake) over `std.net` v2 zero-copy sockets and IPv4/IPv6. Server certificates and hostnames are verified by default; optional `rootCaPem` enables private CAs and `serverName` overrides SNI/hostname verification. TLS failures never downgrade to plaintext.
 - **Stock MySQL 8.0 / 8.4 Authentication**:
   - `caching_sha2_password`: SHA-256 fast-auth (`0x03`) **and** full-auth (`0x04`). Over TLS 1.3 the NUL-terminated password is sent on the encrypted channel; over plaintext TCP the client requests the server RSA public key (`0x02`) only when `allowPublicKeyRetrieval=true` (default `false`) and uses a pure-Lin ASN.1 DER SPKI/PKCS#1 PEM parser + arbitrary-precision `BigUint` modular exponentiation + RFC 8017 RSAES-OAEP-SHA1 encryption. Connects directly to stock MySQL 8.4.
@@ -21,6 +23,12 @@ Pure-Lin MySQL wire protocol client (v10 / 4.1+ / 8.0 / 8.4) with a unified `Pla
   - Typed `MysqlValue` (`Null`, `Bool`, `Int`, `Uint`, `Float`, `Text`, `Bytes`) and `MysqlRow` getters (`GetString`, `GetI64`, `GetU64`, `GetF64`, `GetBool`, `GetBytes`, `IsNull`, plus `*ByName` variants).
   - `MysqlPool`: reusable connection pool with automatic health check (`Ping`) on checkout.
 
+## Recent Changes (`0.3.0`)
+
+- Added `lin-community/db` `0.2.0` driver adapter (`OpenDatabase`, `OpenDatabaseWithLimits`, `WrapPool`) in `src/db_adapter.lin` and `src/db_pool_adapter.lin`.
+- Upgraded to Lin `>=0.22.0` and `lin-community/tls >=0.5.0`.
+- Added `ReadUnaligned`/`WriteUnaligned` little-endian wire primitives, zero-copy single-frame packet framing, and zero-alloc text row / `LenEnc` decoding.
+
 ## Installation
 
 ```toml
@@ -31,6 +39,8 @@ Pure-Lin MySQL wire protocol client (v10 / 4.1+ / 8.0 / 8.4) with a unified `Pla
 ```bash
 lin fetch
 ```
+
+Requires Lin `>=0.22.0`. Dependencies: `lin-community/db >=0.2.0`, `lin-community/tls >=0.5.0`.
 
 ## Usage
 
@@ -116,8 +126,6 @@ pub fun OpenUnified() -> db.Database ! db.DbError {
 
 ### Connection Pooling
 
-
-
 ```lin
 import mysql
 
@@ -157,4 +165,4 @@ docker stop mysql-it
 
 ## License
 
-Apache-2.0
+Apache-2.0 — see [LICENSE](LICENSE).
