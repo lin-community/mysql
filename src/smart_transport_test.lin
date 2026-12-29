@@ -530,3 +530,74 @@ fun BenchMySqlPacketProtocolZeroCopyDecode(b: ^testing.Bench) {
 		b.Keep(count)
 	}
 }
+
+@Test
+fun TestMySqlVectoredWrite64KiB(t: ^testing.Test) {
+	let payloadLen: I64 = 65_536
+	var payload = List[U8].WithCapacity(payloadLen)
+	var i: I64 = 0
+	for i < payloadLen {
+		payload.Push((i * 23 + 3 & 0xFF) as U8)
+		i += 1
+	}
+	let expectedPkt = EncodePacket(payload, 5u8)
+
+	let sqlBuf = List[U8].WithCapacity(payloadLen)
+	i = 0
+	for i < payloadLen {
+		sqlBuf.Push(b'a' + (i % 26) as U8)
+		i += 1
+	}
+	let sql = "SELECT '" + String.FromBytes(sqlBuf.AsSlice()) + "'"
+	let expectedQueryPayload = List[U8].WithCapacity(1 + sql.Len())
+	expectedQueryPayload.Push(COM_QUERY)
+	expectedQueryPayload.AppendSlice(sql.Bytes())
+
+	let gotCh = Channel[PacketFrame].New(4)
+	let opts = smart_socket.ServerOptions{ readBufferBytes: 16_384; maxReadBufferBytes: 262_144 }
+	let proc = smart_socket.MessageProcessor[PacketFrame].FromHandler { _sess, pkt =>
+		_ = gotCh.TrySend(pkt)
+	}
+	var srv = smart_socket.QuickServer[PacketFrame]
+		.New(MySqlPacketProtocol(262_144), proc)
+		.WithOptions(opts)
+	t.AssertOk(srv.Listen("127.0.0.1", 0u16))
+	t.AssertOk(srv.Start())
+	let port = srv.Port()
+	defer {
+		srv.Shutdown()
+	}
+
+	var cli = smart_socket.QuickClient[PacketFrame]
+		.New(MySqlPacketProtocol(262_144), smart_socket.MessageProcessor[PacketFrame].FromHandler { _s, _p => })
+		.WithOptions(opts)
+	let sess = t.AssertOk(cli.Connect("127.0.0.1:" + port.ToString()))
+	defer {
+		cli.Close()
+	}
+
+	t.AssertOk(WriteMySqlPacketVectored(sess, 5u8, var payload))
+	t.AssertOk(WriteMySqlComQueryVectored(sess, 6u8, sql))
+	t.AssertOk(sess.Flush(5000))
+
+	let p1 = match gotCh.RecvTimeoutMs(5000) {
+		.Ok(p) => p
+		_ => {
+			t.Fail("timed out waiting for vectored MySQL packet")
+			return
+		}
+	}
+	t.Equal(p1.sequenceId, 5u8, "packet sequence mismatch")
+	let wire1 = EncodePacket(p1.payload, p1.sequenceId)
+	t.Assert(wire1.AsSlice() == expectedPkt.AsSlice(), "WriteMySqlPacketVectored 64KiB byte mismatch")
+
+	let p2 = match gotCh.RecvTimeoutMs(5000) {
+		.Ok(p) => p
+		_ => {
+			t.Fail("timed out waiting for vectored MySQL COM_QUERY packet")
+			return
+		}
+	}
+	t.Equal(p2.sequenceId, 6u8, "COM_QUERY sequence mismatch")
+	t.Assert(p2.payload.AsSlice() == expectedQueryPayload.AsSlice(), "WriteMySqlComQueryVectored 64KiB byte mismatch")
+}

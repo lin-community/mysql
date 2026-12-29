@@ -34,12 +34,66 @@ def MysqlConn {
 	}
 
 	fun SendPayload(var self, payload: List[U8], startSeq: U8) -> U8 ! MysqlError {
-		let framed = EncodePacket(payload, startSeq)
-		try self.SendAllRaw(framed)
-		let chunks = if payload.Len() == 0 {
-			1
+		let total = payload.Len()
+		var seq = startSeq
+		var chunks: I64 = 0
+		if total == 0 {
+			let hdr: Array[U8, 4] = [0u8, 0u8, 0u8, seq]
+			match self.stream.WriteAll(hdr.AsSlice()) {
+				.Ok(_) => {}
+				.Err(e) => {
+					let kind = if e.kind == io.IoErrorKind.TimedOut {
+						MysqlErrorKind.Timeout
+					} else {
+						MysqlErrorKind.Io
+					}
+					return .Err(MysqlError.New(kind, "mysql: tcp send error: " + e.ToString()))
+				}
+			}
+			chunks = 1
 		} else {
-			payload.Len() / MAX_PACKET_LEN + 1
+			var off: I64 = 0
+			for off < total {
+				let rem = total - off
+				let take = if rem > MAX_PACKET_LEN {
+					MAX_PACKET_LEN
+				} else {
+					rem
+				}
+				let hdr: Array[U8, 4] = [
+					(take & 0xFF) as U8, ((take >> 8) & 0xFF) as U8, ((take >> 16) & 0xFF) as U8,
+					seq,
+				]
+				match self.stream.WritePair(hdr.AsSlice(), payload[off..off + take]) {
+					.Ok(_) => {}
+					.Err(e) => {
+						let kind = if e.kind == io.IoErrorKind.TimedOut {
+							MysqlErrorKind.Timeout
+						} else {
+							MysqlErrorKind.Io
+						}
+						return .Err(MysqlError.New(kind, "mysql: tcp send error: " + e.ToString()))
+					}
+				}
+				off += take
+				seq = (seq as I64 + 1 & 0xFF) as U8
+				chunks += 1
+				if take == MAX_PACKET_LEN && off == total {
+					let term: Array[U8, 4] = [0u8, 0u8, 0u8, seq]
+					match self.stream.WriteAll(term.AsSlice()) {
+						.Ok(_) => {}
+						.Err(e) => {
+							let kind = if e.kind == io.IoErrorKind.TimedOut {
+								MysqlErrorKind.Timeout
+							} else {
+								MysqlErrorKind.Io
+							}
+							return .Err(MysqlError.New(kind, "mysql: tcp send error: " + e.ToString()))
+						}
+					}
+					chunks += 1
+				}
+			}
 		}
 		let next = (startSeq as I64 + chunks & 0xFF) as U8
 		self.nextSeq = next

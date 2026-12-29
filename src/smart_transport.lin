@@ -262,6 +262,45 @@ pub fun EncodeMySqlBatchShared(packets: List[PacketFrame]) -> smart_socket.Share
 	.Ok(smart_socket.SharedBytes.FromOwned(var buf))
 }
 
+/// Encodes and sends a single MySQL wire packet (`3B LE len + 1B seq` header + owned `payload`)
+/// via zero-copy `WriteVectoredPair` without concatenating the two buffers.
+pub fun WriteMySqlPacketVectored(
+	session: smart_socket.Session,
+	seq: U8,
+	var payload: List[U8],
+) -> Unit ! smart_socket.SocketError {
+	let n = payload.Len()
+	if n > MAX_PACKET_LEN {
+		return .Err(smart_socket.SocketError.New(.LimitExceeded, "mysql: single packet payload exceeds MAX_PACKET_LEN"))
+	}
+	var hdr = List[U8].WithCapacity(4)
+	WriteU24Le(hdr, n as U32)
+	hdr.Push(seq)
+	session.WriteVectoredPair(var hdr, var payload)
+}
+
+/// Sends a MySQL `COM_QUERY` (`0x03`) command using zero-copy `WriteVectoredPair`
+/// (`5-byte [3B LE len, seq, 0x03]` header + SQL payload bytes).
+pub fun WriteMySqlComQueryVectored(
+	session: smart_socket.Session,
+	seq: U8,
+	sql: String,
+) -> Unit ! smart_socket.SocketError {
+	let payloadLen = 1 + sql.Len()
+	if payloadLen > MAX_PACKET_LEN {
+		return .Err(smart_socket.SocketError.New(.LimitExceeded, "mysql: COM_QUERY exceeds MAX_PACKET_LEN"))
+	}
+	var hdr = List[U8].WithCapacity(5)
+	WriteU24Le(hdr, payloadLen as U32)
+	hdr.Push(seq)
+	hdr.Push(COM_QUERY)
+	var body = List[U8].WithCapacity(sql.Len())
+	if sql.Len() > 0 {
+		body.AppendSlice(sql.Bytes())
+	}
+	session.WriteVectoredPair(var hdr, var body)
+}
+
 /// Enqueues an immutable `smart_socket.SharedBytes` MySQL payload onto `session` with zero copy.
 pub fun WriteMySqlShared(
 	session: smart_socket.Session,
