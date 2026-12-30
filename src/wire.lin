@@ -128,6 +128,7 @@ pub const CACHING_SHA2_PERFORM_FULL_AUTH: U8 = 0x04 as U8
 /// Reinterprets an IEEE-754 `F64` as its raw 64-bit unsigned integer bit pattern.
 @Inline
 @NoGC
+// SAFETY: `U64` and `F64` are both 64-bit value types; `BitCast` preserves all raw IEEE-754 bits with no UB.
 pub fun F64ToBits(v: F64) -> U64 {
 	unsafe {
 		mem.BitCast[U64, F64](v)
@@ -137,6 +138,7 @@ pub fun F64ToBits(v: F64) -> U64 {
 /// Reinterprets a raw 64-bit unsigned integer bit pattern as an IEEE-754 `F64`.
 @Inline
 @NoGC
+// SAFETY: `U64` and `F64` are both 64-bit value types; `BitCast` accepts any 64-bit IEEE-754 pattern with no UB.
 pub fun F64FromBits(bits: U64) -> F64 {
 	unsafe {
 		mem.BitCast[F64, U64](bits)
