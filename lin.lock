@@ -5,9 +5,9 @@ version = 1
 name = "db"
 git = "https://github.com/lin-community/db.git"
 requested = "version:>=0.2.0"
-rev = "7e6da2cd7706e924f18ea82f314aac40dfe7da6d"
+rev = "b5d73a60bef090400a311e94a237b41ceb6b0dcd"
 pkg = "lin-community/db"
-version = "0.2.0"
+version = "0.2.2"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["sql_builder"]
 
@@ -15,35 +15,35 @@ deps = ["sql_builder"]
 name = "pqc"
 git = "https://github.com/lin-community/pqc.git"
 requested = "version:>=0.2.0"
-rev = "a37f8abeb17341ad39db0b96769cf76d15e59db3"
+rev = "7ad1b2a838d594cedea23315a9287a87c4056cef"
 pkg = "lin-community/pqc"
-version = "0.2.0"
+version = "0.2.4"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "smart_socket"
 git = "https://github.com/lin-community/smart-socket.git"
 requested = "version:^0.2.3"
-rev = "6ac4de65a685b1b3402694127d0c369088efec6f"
+rev = "a17cdfdb84d2a254bf62c1497fcb84268388d360"
 pkg = "lin-community/smart-socket"
-version = "0.2.3"
+version = "0.2.7"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "sql_builder"
 git = "https://github.com/lin-community/sql-builder.git"
-requested = "version:>=0.1.0"
-rev = "1ddb7532a12d244756517dec5325a8cb69199917"
+requested = "version:>=0.1.4"
+rev = "428b5d1b56738d4eec4b1f5fc7ee4e36122f490d"
 pkg = "lin-community/sql-builder"
-version = "0.1.2"
+version = "0.1.4"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "tls"
 git = "https://github.com/lin-community/tls.git"
 requested = "version:>=0.5.0"
-rev = "c0a974dad215aa685d5df1d3dcb84e4dc759ffcc"
+rev = "d95d4c82ecd72e8fb2165f38a26d5dcf4c760b31"
 pkg = "lin-community/tls"
-version = "0.5.0"
+version = "0.5.2"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["pqc"]
