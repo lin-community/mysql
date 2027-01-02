@@ -10,68 +10,58 @@ pub fun EncodeComStmtExecuteInto(out: List[U8], stmtId: U32, params: Slice[Mysql
 		(numParams + 7) / 8
 	}
 	out.Reserve(10 + bitmapLen + 1 + numParams * 10)
-	out.Push(COM_STMT_EXECUTE)
-	WriteU32Le(out, stmtId)
-	out.Push(0 as U8) // flags: CURSOR_TYPE_NO_CURSOR
-	WriteU32Le(out, 1 as U32) // iteration_count = 1
+	let hdr: Array[U8, 10] = [
+		COM_STMT_EXECUTE,
+		(stmtId & 0xFFu32) as U8,
+		((stmtId >> 8u32) & 0xFFu32) as U8,
+		((stmtId >> 16u32) & 0xFFu32) as U8,
+		((stmtId >> 24u32) & 0xFFu32) as U8,
+		0u8,
+		1u8,
+		0u8,
+		0u8,
+		0u8,
+	]
+	// flags: CURSOR_TYPE_NO_CURSOR
+	// iteration_count = 1
+	out.AppendSlice(hdr.AsSlice())
 
 	if numParams == 0 {
 		return
 	}
 
-	// Null bitmap: (numParams + 7) / 8 bytes (0-bit offset for execute request), written directly into `out`.
-	let bitmapStart = out.Len()
-	var i: I64 = 0
-	for i < bitmapLen {
-		out.Push(0 as U8)
-		i += 1
-	}
-	i = 0
-	for i < numParams {
-		if params[i].IsNull() {
-			let idx = bitmapStart + i / 8
-			let bitMask = (1 << (i % 8)) as U8
-			out.Set(idx, out[idx] | bitMask)
+	// Null bitmap: (numParams + 7) / 8 bytes (0-bit offset for execute request), computed per byte.
+	var byteIdx: I64 = 0
+	for byteIdx < bitmapLen {
+		var mask: U8 = 0u8
+		let base = byteIdx * 8
+		var bit: I64 = 0
+		for bit < 8 && base + bit < numParams {
+			if params[base + bit].IsNull() {
+				mask = mask | ((1 << bit) as U8)
+			}
+			bit += 1
 		}
-		i += 1
+		out.Push(mask)
+		byteIdx += 1
 	}
 
 	// new_params_bind_flag = 1 (send parameter type headers)
-	out.Push(1 as U8)
+	out.Push(1u8)
 
 	// Parameter type headers (2 bytes per param: typeCode, unsignedFlag)
-	i = 0
+	var i: I64 = 0
 	for i < numParams {
-		match params[i] {
-			.Null => {
-				out.Push(MYSQL_TYPE_NULL)
-				out.Push(0x00 as U8)
-			}
-			.Bool(_) => {
-				out.Push(MYSQL_TYPE_TINY)
-				out.Push(0x00 as U8)
-			}
-			.Int(_) => {
-				out.Push(MYSQL_TYPE_LONGLONG)
-				out.Push(0x00 as U8)
-			}
-			.Uint(_) => {
-				out.Push(MYSQL_TYPE_LONGLONG)
-				out.Push(0x80 as U8)
-			}
-			.Float(_) => {
-				out.Push(MYSQL_TYPE_DOUBLE)
-				out.Push(0x00 as U8)
-			}
-			.Text(_) => {
-				out.Push(MYSQL_TYPE_VAR_STRING)
-				out.Push(0x00 as U8)
-			}
-			.Bytes(_) => {
-				out.Push(MYSQL_TYPE_BLOB)
-				out.Push(0x00 as U8)
-			}
+		let pair: Array[U8, 2] = match params[i] {
+			.Null => [MYSQL_TYPE_NULL, 0x00u8]
+			.Bool(_) => [MYSQL_TYPE_TINY, 0x00u8]
+			.Int(_) => [MYSQL_TYPE_LONGLONG, 0x00u8]
+			.Uint(_) => [MYSQL_TYPE_LONGLONG, 0x80u8]
+			.Float(_) => [MYSQL_TYPE_DOUBLE, 0x00u8]
+			.Text(_) => [MYSQL_TYPE_VAR_STRING, 0x00u8]
+			.Bytes(_) => [MYSQL_TYPE_BLOB, 0x00u8]
 		}
+		out.AppendSlice(pair.AsSlice())
 		i += 1
 	}
 

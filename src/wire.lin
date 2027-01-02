@@ -1,6 +1,6 @@
 //! Pure-Lin MySQL Client/Server wire protocol codec (v10 / 4.1+ / 8.0 / 8.4):
-//! protocol constants, numeric parsing/formatting, little-endian & length-encoded primitives,
-//! packet framing, and handshake/auth/OK/ERR/EOF/column/prepared-statement packets.
+//! protocol constants, IEEE-754 bit-cast helpers, and little-endian & length-encoded
+//! wire primitives.
 //!
 //! This module is 100% target-independent (zero OS/network/FFI dependencies).
 
@@ -122,14 +122,14 @@ pub const CACHING_SHA2_FAST_AUTH_SUCCESS: U8 = 0x03 as U8
 pub const CACHING_SHA2_PERFORM_FULL_AUTH: U8 = 0x04 as U8
 
 // ============================================================================
-// IEEE-754 Bit-Cast & Numeric Parsing / Formatting Helpers
+// IEEE-754 Bit-Cast Helpers
 // ============================================================================
 
 /// Reinterprets an IEEE-754 `F64` as its raw 64-bit unsigned integer bit pattern.
 @Inline
 @NoGC
-// SAFETY: `U64` and `F64` are both 64-bit value types; `BitCast` preserves all raw IEEE-754 bits with no UB.
 pub fun F64ToBits(v: F64) -> U64 {
+	// SAFETY: `U64` and `F64` are both 64-bit value types; `BitCast` preserves all raw IEEE-754 bits with no UB.
 	unsafe {
 		mem.BitCast[U64, F64](v)
 	}
@@ -138,8 +138,8 @@ pub fun F64ToBits(v: F64) -> U64 {
 /// Reinterprets a raw 64-bit unsigned integer bit pattern as an IEEE-754 `F64`.
 @Inline
 @NoGC
-// SAFETY: `U64` and `F64` are both 64-bit value types; `BitCast` accepts any 64-bit IEEE-754 pattern with no UB.
 pub fun F64FromBits(bits: U64) -> F64 {
+	// SAFETY: `U64` and `F64` are both 64-bit value types; `BitCast` accepts any 64-bit IEEE-754 pattern with no UB.
 	unsafe {
 		mem.BitCast[F64, U64](bits)
 	}
@@ -178,663 +178,18 @@ pub fun DecodeFloat32Bits(bits32: U32) -> F64 {
 	F64FromBits(sign64 | (e64 << (52 as U64)) | m64)
 }
 
-fun AsciiTrim(s: String) -> String {
-	var start: I64 = 0
-	var end = s.Len()
-	for start < end {
-		let b = s.ByteAt(start)
-		if b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' {
-			start += 1
-		} else {
-			break
-		}
-	}
-	for end > start {
-		let b = s.ByteAt(end - 1)
-		if b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' {
-			end -= 1
-		} else {
-			break
-		}
-	}
-	s.Slice(start, end)
+// ============================================================================
+// Cold Wire Error Constructors
+// ============================================================================
+
+@Cold
+fun WireProtocolErr(msg: String) -> MysqlError {
+	MysqlError.New(.Protocol, msg)
 }
 
-fun AsciiLower(s: String) -> String {
-	let sb = StringBuilder.New()
-	var i: I64 = 0
-	for i < s.Len() {
-		let b = s.ByteAt(i)
-		if b >= b'A' && b <= b'Z' {
-			sb.AppendByte((b as I64 + 32) as U8)
-		} else {
-			sb.AppendByte(b)
-		}
-		i += 1
-	}
-	sb.Build()
-}
-
-@When(BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64)
-@NoGC
-fun FindNulSliceSwarLong(s: Slice[U8], start: I64) -> I64 {
-	let n = s.Len()
-	var i = start
-	fixed (s) {
-		// SAFETY: loop guard `i + 8 <= n == s.Len()` guarantees 8 readable bytes at `p + i`.
-		unsafe {
-			let p = s.AsPtr()
-			let loMask: U64 = 0x0101010101010101u64
-			let hiMask: U64 = 0x8080808080808080u64
-			for i + 8 <= n {
-				let w = mem.ReadUnaligned[U64]((p + i) as *U64)
-				if (w - loMask & ~w & hiMask) != 0u64 {
-					var k = i
-					let end = i + 8
-					for k < end {
-						if *(p + k) == 0u8 {
-							return k
-						}
-						k += 1
-					}
-				}
-				i += 8
-			}
-		}
-	}
-	for i < n {
-		if s[i] == 0u8 {
-			return i
-		}
-		i += 1
-	}
-	-1
-}
-
-@When(BuildTarget.ARCH != .X86_64 && BuildTarget.ARCH != .AArch64)
-@NoGC
-fun FindNulSliceSwarLong(s: Slice[U8], start: I64) -> I64 {
-	let n = s.Len()
-	var i = start
-	for i < n {
-		if s[i] == 0u8 {
-			return i
-		}
-		i += 1
-	}
-	-1
-}
-
-@NoGC
-fun FindNulSliceSwar(s: Slice[U8], start: I64) -> I64 {
-	let n = s.Len()
-	if start < 0 || start >= n {
-		return -1
-	}
-	var i = start
-	// Check first 8 bytes scalar to avoid GC-pin overhead on short strings (e.g. server versions, plugin names).
-	let shortEnd = if start + 8 < n { start + 8 } else { n }
-	for i < shortEnd {
-		if s[i] == 0u8 {
-			return i
-		}
-		i += 1
-	}
-	if n - i >= 8 {
-		return FindNulSliceSwarLong(s, i)
-	}
-	for i < n {
-		if s[i] == 0u8 {
-			return i
-		}
-		i += 1
-	}
-	-1
-}
-
-fun HasNulByte(s: String) -> Bool {
-	FindNulSliceSwar(s.Bytes(), 0) >= 0
-}
-
-/// Compares two ASCII strings case-insensitively without allocating.
-pub fun AsciiEqualFold(a: String, b: String) -> Bool {
-	if a.Len() != b.Len() {
-		return false
-	}
-	var i: I64 = 0
-	for i < a.Len() {
-		var ca = a.ByteAt(i)
-		var cb = b.ByteAt(i)
-		if ca >= b'A' && ca <= b'Z' {
-			ca = (ca as I64 + 32) as U8
-		}
-		if cb >= b'A' && cb <= b'Z' {
-			cb = (cb as I64 + 32) as U8
-		}
-		if ca != cb {
-			return false
-		}
-		i += 1
-	}
-	true
-}
-
-/// Parses a base-10 unsigned 64-bit integer string.
-pub fun ParseU64String(s: String) -> ?U64 {
-	let t = AsciiTrim(s)
-	if t.Len() == 0 {
-		return .None
-	}
-	var i: I64 = 0
-	if t.ByteAt(0) == b'+' {
-		i = 1
-		if i >= t.Len() {
-			return .None
-		}
-	}
-	var acc: U64 = 0 as U64
-	let maxDiv10: U64 = 1844674407370955161 as U64
-	let maxMod10: U64 = 5 as U64
-	for i < t.Len() {
-		let b = t.ByteAt(i)
-		if b < b'0' || b > b'9' {
-			return .None
-		}
-		let d = (b - b'0') as U64
-		if acc > maxDiv10 || (acc == maxDiv10 && d > maxMod10) {
-			return .None
-		}
-		acc = acc * 10 as U64 + d
-		i += 1
-	}
-	.Some(acc)
-}
-
-/// Parses a base-10 signed 64-bit integer string (including `I64_MIN`).
-pub fun ParseI64String(s: String) -> ?I64 {
-	let t = AsciiTrim(s)
-	if t.Len() == 0 {
-		return .None
-	}
-	var i: I64 = 0
-	var neg = false
-	let first = t.ByteAt(0)
-	if first == b'-' {
-		neg = true
-		i = 1
-	} else if first == b'+' {
-		i = 1
-	}
-	if i >= t.Len() {
-		return .None
-	}
-	let limit: U64 = if neg {
-		9223372036854775808 as U64
-	} else {
-		9223372036854775807 as U64
-	}
-	let maxDiv10 = limit / 10 as U64
-	let maxMod10 = limit % 10 as U64
-	var acc: U64 = 0 as U64
-	for i < t.Len() {
-		let b = t.ByteAt(i)
-		if b < b'0' || b > b'9' {
-			return .None
-		}
-		let d = (b - b'0') as U64
-		if acc > maxDiv10 || (acc == maxDiv10 && d > maxMod10) {
-			return .None
-		}
-		acc = acc * 10 as U64 + d
-		i += 1
-	}
-	if neg {
-		if acc == 9223372036854775808 as U64 {
-			return .Some(0x8000000000000000 as U64 as I64)
-		}
-		return .Some(0 - acc as I64)
-	}
-	.Some(acc as I64)
-}
-
-@NoGC
-fun Pow10F64(exp: I64) -> F64 {
-	var e = exp
-	var base = 10.0
-	var res = 1.0
-	for e > 0 {
-		if (e & 1) != 0 {
-			res *= base
-		}
-		base *= base
-		e = e >> 1
-	}
-	res
-}
-
-/// Parses a base-10 floating-point string (supporting optional sign, decimal point, and exponent).
-pub fun ParseF64String(s: String) -> ?F64 {
-	let t = AsciiTrim(s)
-	if t.Len() == 0 {
-		return .None
-	}
-	var i: I64 = 0
-	var neg = false
-	if t.ByteAt(i) == b'-' {
-		neg = true
-		i += 1
-	} else if t.ByteAt(i) == b'+' {
-		i += 1
-	}
-	if i >= t.Len() {
-		return .None
-	}
-
-	var digits: I64 = 0
-	var sigDigits: I64 = 0
-	var val: F64 = 0.0
-	var fracScale: I64 = 0
-	var extraIntExp: I64 = 0
-	var seenDot = false
-
-	for i < t.Len() {
-		let b = t.ByteAt(i)
-		if b >= b'0' && b <= b'9' {
-			digits += 1
-			let d = (b - b'0') as I64
-			if sigDigits == 0 && d == 0 {
-				if seenDot {
-					fracScale += 1
-				}
-			} else if sigDigits < 19 {
-				sigDigits += 1
-				val = val * 10.0 + d as F64
-				if seenDot {
-					fracScale += 1
-				}
-			} else if !seenDot {
-				extraIntExp += 1
-			}
-			i += 1
-		} else if b == b'.' && !seenDot {
-			seenDot = true
-			i += 1
-		} else {
-			break
-		}
-	}
-	if digits == 0 {
-		return .None
-	}
-
-	var expVal: I64 = 0
-	if i < t.Len() && (t.ByteAt(i) == b'e' || t.ByteAt(i) == b'E') {
-		i += 1
-		var expNeg = false
-		if i < t.Len() && t.ByteAt(i) == b'-' {
-			expNeg = true
-			i += 1
-		} else if i < t.Len() && t.ByteAt(i) == b'+' {
-			i += 1
-		}
-		var expDigits: I64 = 0
-		for i < t.Len() {
-			let b = t.ByteAt(i)
-			if b < b'0' || b > b'9' {
-				return .None
-			}
-			expDigits += 1
-			if expVal < 10000 {
-				expVal = expVal * 10 + (b - b'0') as I64
-			}
-			i += 1
-		}
-		if expDigits == 0 {
-			return .None
-		}
-		if expNeg {
-			expVal = 0 - expVal
-		}
-	}
-	if i != t.Len() {
-		return .None
-	}
-
-	let netExp = expVal + extraIntExp - fracScale
-	if netExp > 0 {
-		var rem = netExp
-		for rem > 0 {
-			let step = if rem > 300 { 300 } else { rem }
-			val *= Pow10F64(step)
-			rem -= step
-		}
-	} else if netExp < 0 {
-		var rem = 0 - netExp
-		for rem > 0 {
-			let step = if rem > 300 { 300 } else { rem }
-			val /= Pow10F64(step)
-			rem -= step
-		}
-	}
-	if neg {
-		if val == 0.0 {
-			return .Some(F64FromBits(0x8000000000000000 as U64))
-		}
-		val = 0.0 - val
-	}
-	.Some(val)
-}
-
-fun FormatU64(v: U64) -> String {
-	if v == 0 as U64 {
-		return "0"
-	}
-	let rev: List[U8] = []
-	var cur = v
-	for cur > 0 as U64 {
-		let d = (cur % 10 as U64) as U8
-		rev.Push((b'0' as I64 + d as I64) as U8)
-		cur = cur / 10 as U64
-	}
-	let sb = StringBuilder.New()
-	var i = rev.Len() - 1
-	for i >= 0 {
-		sb.AppendByte(rev[i])
-		i -= 1
-	}
-	sb.Build()
-}
-
-fun FormatI64(v: I64) -> String {
-	if v >= 0 {
-		return FormatU64(v as U64)
-	}
-	let uv = v as U64
-	if uv == 0x8000000000000000 as U64 {
-		return "-9223372036854775808"
-	}
-	"-" + FormatU64((0 - v) as U64)
-}
-
-fun FormatPadDigits(v: I64, width: I64) -> String {
-	let raw = FormatI64(v)
-	let sb = StringBuilder.New()
-	var pad = width - raw.Len()
-	for pad > 0 {
-		sb.AppendByte(b'0')
-		pad -= 1
-	}
-	sb.Append(raw)
-	sb.Build()
-}
-
-/// Parses a base-10 unsigned 64-bit integer directly from `buf[start..end]` without allocating.
-@NoGC
-fun ParseU64Slice(buf: Slice[U8], start: I64, end: I64) -> ?U64 {
-	if start < 0 || end < start || end > buf.Len() {
-		return .None
-	}
-	var lo = start
-	var hi = end
-	for lo < hi {
-		let b = buf[lo]
-		if b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' {
-			lo += 1
-		} else {
-			break
-		}
-	}
-	for hi > lo {
-		let b = buf[hi - 1]
-		if b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' {
-			hi -= 1
-		} else {
-			break
-		}
-	}
-	if lo >= hi {
-		return .None
-	}
-	var i = lo
-	if buf[i] == b'+' {
-		i += 1
-		if i >= hi {
-			return .None
-		}
-	}
-	var acc: U64 = 0 as U64
-	let maxDiv10: U64 = 1844674407370955161 as U64
-	let maxMod10: U64 = 5 as U64
-	for i < hi {
-		let b = buf[i]
-		if b < b'0' || b > b'9' {
-			return .None
-		}
-		let d = (b - b'0') as U64
-		if acc > maxDiv10 || (acc == maxDiv10 && d > maxMod10) {
-			return .None
-		}
-		acc = acc * 10 as U64 + d
-		i += 1
-	}
-	.Some(acc)
-}
-
-/// Parses a base-10 unsigned 64-bit integer directly from `buf[start..end]` without allocating.
-fun ParseU64Bytes(buf: List[U8], start: I64, end: I64) -> ?U64 {
-	ParseU64Slice(buf.AsSlice(), start, end)
-}
-
-/// Parses a base-10 signed 64-bit integer (including `I64_MIN`) directly from `buf[start..end]`.
-@NoGC
-fun ParseI64Slice(buf: Slice[U8], start: I64, end: I64) -> ?I64 {
-	if start < 0 || end < start || end > buf.Len() {
-		return .None
-	}
-	var lo = start
-	var hi = end
-	for lo < hi {
-		let b = buf[lo]
-		if b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' {
-			lo += 1
-		} else {
-			break
-		}
-	}
-	for hi > lo {
-		let b = buf[hi - 1]
-		if b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' {
-			hi -= 1
-		} else {
-			break
-		}
-	}
-	if lo >= hi {
-		return .None
-	}
-	var i = lo
-	var neg = false
-	let first = buf[i]
-	if first == b'-' {
-		neg = true
-		i += 1
-	} else if first == b'+' {
-		i += 1
-	}
-	if i >= hi {
-		return .None
-	}
-	let limit: U64 = if neg {
-		9223372036854775808 as U64
-	} else {
-		9223372036854775807 as U64
-	}
-	let maxDiv10 = limit / 10 as U64
-	let maxMod10 = limit % 10 as U64
-	var acc: U64 = 0 as U64
-	for i < hi {
-		let b = buf[i]
-		if b < b'0' || b > b'9' {
-			return .None
-		}
-		let d = (b - b'0') as U64
-		if acc > maxDiv10 || (acc == maxDiv10 && d > maxMod10) {
-			return .None
-		}
-		acc = acc * 10 as U64 + d
-		i += 1
-	}
-	if neg {
-		if acc == 9223372036854775808 as U64 {
-			return .Some(0x8000000000000000 as U64 as I64)
-		}
-		return .Some(0 - acc as I64)
-	}
-	.Some(acc as I64)
-}
-
-/// Parses a base-10 signed 64-bit integer (including `I64_MIN`) directly from `buf[start..end]`.
-fun ParseI64Bytes(buf: List[U8], start: I64, end: I64) -> ?I64 {
-	ParseI64Slice(buf.AsSlice(), start, end)
-}
-
-/// Parses a base-10 floating-point number directly from `buf[start..end]` without allocating.
-@NoGC
-fun ParseF64Slice(buf: Slice[U8], start: I64, end: I64) -> ?F64 {
-	if start < 0 || end < start || end > buf.Len() {
-		return .None
-	}
-	var lo = start
-	var hi = end
-	for lo < hi {
-		let b = buf[lo]
-		if b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' {
-			lo += 1
-		} else {
-			break
-		}
-	}
-	for hi > lo {
-		let b = buf[hi - 1]
-		if b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' {
-			hi -= 1
-		} else {
-			break
-		}
-	}
-	if lo >= hi {
-		return .None
-	}
-	var i = lo
-	var neg = false
-	if buf[i] == b'-' {
-		neg = true
-		i += 1
-	} else if buf[i] == b'+' {
-		i += 1
-	}
-	if i >= hi {
-		return .None
-	}
-
-	var digits: I64 = 0
-	var sigDigits: I64 = 0
-	var val: F64 = 0.0
-	var fracScale: I64 = 0
-	var extraIntExp: I64 = 0
-	var seenDot = false
-
-	for i < hi {
-		let b = buf[i]
-		if b >= b'0' && b <= b'9' {
-			digits += 1
-			let d = (b - b'0') as I64
-			if sigDigits == 0 && d == 0 {
-				if seenDot {
-					fracScale += 1
-				}
-			} else if sigDigits < 19 {
-				sigDigits += 1
-				val = val * 10.0 + d as F64
-				if seenDot {
-					fracScale += 1
-				}
-			} else if !seenDot {
-				extraIntExp += 1
-			}
-			i += 1
-		} else if b == b'.' && !seenDot {
-			seenDot = true
-			i += 1
-		} else {
-			break
-		}
-	}
-	if digits == 0 {
-		return .None
-	}
-
-	var expVal: I64 = 0
-	if i < hi && (buf[i] == b'e' || buf[i] == b'E') {
-		i += 1
-		var expNeg = false
-		if i < hi && buf[i] == b'-' {
-			expNeg = true
-			i += 1
-		} else if i < hi && buf[i] == b'+' {
-			i += 1
-		}
-		var expDigits: I64 = 0
-		for i < hi {
-			let b = buf[i]
-			if b < b'0' || b > b'9' {
-				return .None
-			}
-			expDigits += 1
-			if expVal < 10000 {
-				expVal = expVal * 10 + (b - b'0') as I64
-			}
-			i += 1
-		}
-		if expDigits == 0 {
-			return .None
-		}
-		if expNeg {
-			expVal = 0 - expVal
-		}
-	}
-	if i != hi {
-		return .None
-	}
-
-	let netExp = expVal + extraIntExp - fracScale
-	if netExp > 0 {
-		var rem = netExp
-		for rem > 0 {
-			let step = if rem > 300 { 300 } else { rem }
-			val *= Pow10F64(step)
-			rem -= step
-		}
-	} else if netExp < 0 {
-		var rem = 0 - netExp
-		for rem > 0 {
-			let step = if rem > 300 { 300 } else { rem }
-			val /= Pow10F64(step)
-			rem -= step
-		}
-	}
-	if neg {
-		if val == 0.0 {
-			return .Some(F64FromBits(0x8000000000000000 as U64))
-		}
-		val = 0.0 - val
-	}
-	.Some(val)
-}
-
-/// Parses a base-10 floating-point number directly from `buf[start..end]` without allocating.
-fun ParseF64Bytes(buf: List[U8], start: I64, end: I64) -> ?F64 {
-	ParseF64Slice(buf.AsSlice(), start, end)
+@Cold
+fun WireLimitErr(msg: String) -> MysqlError {
+	MysqlError.New(.LimitExceeded, msg)
 }
 
 // ============================================================================
@@ -870,49 +225,46 @@ fun ReadU64LeRaw(s: Slice[U8], pos: I64) -> U64 {
 /// Appends a 16-bit unsigned little-endian integer to `out`.
 @Inline
 pub fun WriteU16Le(out: List[U8], v: U16) {
-	out.Reserve(2)
-	out.Push((v & 0xFFu16) as U8)
-	out.Push((v >> 8u16) as U8)
+	let tmp: Array[U8, 2] = [(v & 0xFFu16) as U8, (v >> 8u16) as U8]
+	out.AppendSlice(tmp.AsSlice())
 }
 
 /// Appends a 24-bit unsigned little-endian integer to `out`.
 @Inline
 pub fun WriteU24Le(out: List[U8], v: U32) {
-	out.Reserve(3)
-	out.Push((v & 0xFFu32) as U8)
-	out.Push(((v >> 8u32) & 0xFFu32) as U8)
-	out.Push(((v >> 16u32) & 0xFFu32) as U8)
+	let tmp: Array[U8, 3] = [
+		(v & 0xFFu32) as U8, ((v >> 8u32) & 0xFFu32) as U8, ((v >> 16u32) & 0xFFu32) as U8,
+	]
+	out.AppendSlice(tmp.AsSlice())
 }
 
 /// Appends a 32-bit unsigned little-endian integer to `out`.
 @Inline
 pub fun WriteU32Le(out: List[U8], v: U32) {
-	out.Reserve(4)
-	out.Push((v & 0xFFu32) as U8)
-	out.Push(((v >> 8u32) & 0xFFu32) as U8)
-	out.Push(((v >> 16u32) & 0xFFu32) as U8)
-	out.Push(((v >> 24u32) & 0xFFu32) as U8)
+	let tmp: Array[U8, 4] = [
+		(v & 0xFFu32) as U8, ((v >> 8u32) & 0xFFu32) as U8, ((v >> 16u32) & 0xFFu32) as U8,
+		((v >> 24u32) & 0xFFu32) as U8,
+	]
+	out.AppendSlice(tmp.AsSlice())
 }
 
 /// Appends a 64-bit unsigned little-endian integer to `out`.
 @Inline
 pub fun WriteU64Le(out: List[U8], v: U64) {
-	out.Reserve(8)
-	out.Push((v & 0xFFu64) as U8)
-	out.Push(((v >> 8u64) & 0xFFu64) as U8)
-	out.Push(((v >> 16u64) & 0xFFu64) as U8)
-	out.Push(((v >> 24u64) & 0xFFu64) as U8)
-	out.Push(((v >> 32u64) & 0xFFu64) as U8)
-	out.Push(((v >> 40u64) & 0xFFu64) as U8)
-	out.Push(((v >> 48u64) & 0xFFu64) as U8)
-	out.Push(((v >> 56u64) & 0xFFu64) as U8)
+	let tmp: Array[U8, 8] = [
+		(v & 0xFFu64) as U8, ((v >> 8u64) & 0xFFu64) as U8, ((v >> 16u64) & 0xFFu64) as U8,
+		((v >> 24u64) & 0xFFu64) as U8, ((v >> 32u64) & 0xFFu64) as U8,
+		((v >> 40u64) & 0xFFu64) as U8, ((v >> 48u64) & 0xFFu64) as U8,
+		((v >> 56u64) & 0xFFu64) as U8,
+	]
+	out.AppendSlice(tmp.AsSlice())
 }
 
 /// Reads a 16-bit unsigned little-endian integer from `buf` at `pos`.
 @Inline
 pub fun ReadU16Le(buf: List[U8], pos: I64) -> U16 ! MysqlError {
 	if pos < 0 || buf.Len() - pos < 2 {
-		return .Err(MysqlError.New(.Protocol, "mysql: wire: unexpected EOF reading U16"))
+		return .Err(WireProtocolErr("mysql: wire: unexpected EOF reading U16"))
 	}
 	.Ok(ReadU16LeRaw(buf.AsSlice(), pos))
 }
@@ -921,7 +273,7 @@ pub fun ReadU16Le(buf: List[U8], pos: I64) -> U16 ! MysqlError {
 @Inline
 pub fun ReadU24Le(buf: List[U8], pos: I64) -> U32 ! MysqlError {
 	if pos < 0 || buf.Len() - pos < 3 {
-		return .Err(MysqlError.New(.Protocol, "mysql: wire: unexpected EOF reading U24"))
+		return .Err(WireProtocolErr("mysql: wire: unexpected EOF reading U24"))
 	}
 	.Ok(ReadU24LeRaw(buf.AsSlice(), pos))
 }
@@ -930,7 +282,7 @@ pub fun ReadU24Le(buf: List[U8], pos: I64) -> U32 ! MysqlError {
 @Inline
 pub fun ReadU32Le(buf: List[U8], pos: I64) -> U32 ! MysqlError {
 	if pos < 0 || buf.Len() - pos < 4 {
-		return .Err(MysqlError.New(.Protocol, "mysql: wire: unexpected EOF reading U32"))
+		return .Err(WireProtocolErr("mysql: wire: unexpected EOF reading U32"))
 	}
 	.Ok(ReadU32LeRaw(buf.AsSlice(), pos))
 }
@@ -939,7 +291,7 @@ pub fun ReadU32Le(buf: List[U8], pos: I64) -> U32 ! MysqlError {
 @Inline
 pub fun ReadU64Le(buf: List[U8], pos: I64) -> U64 ! MysqlError {
 	if pos < 0 || buf.Len() - pos < 8 {
-		return .Err(MysqlError.New(.Protocol, "mysql: wire: unexpected EOF reading U64"))
+		return .Err(WireProtocolErr("mysql: wire: unexpected EOF reading U64"))
 	}
 	.Ok(ReadU64LeRaw(buf.AsSlice(), pos))
 }
@@ -949,27 +301,26 @@ pub fun ReadU64Le(buf: List[U8], pos: I64) -> U64 ! MysqlError {
 pub fun WriteLenEncInt(out: List[U8], v: U64) {
 	if v < 251 as U64 {
 		out.Push(v as U8)
-	} else if v < 65536 as U64 {
-		out.Reserve(3)
-		out.Push(0xFC as U8)
-		out.Push((v & 0xFFu64) as U8)
-		out.Push(((v >> 8u64) & 0xFFu64) as U8)
-	} else if v < 16777216 as U64 {
-		out.Reserve(4)
-		out.Push(0xFD as U8)
-		out.Push((v & 0xFFu64) as U8)
-		out.Push(((v >> 8u64) & 0xFFu64) as U8)
-		out.Push(((v >> 16u64) & 0xFFu64) as U8)
-	} else {
-		out.Reserve(9)
-		out.Push(0xFE as U8)
-		out.Push((v & 0xFFu64) as U8)
-		out.Push(((v >> 8u64) & 0xFFu64) as U8)
-		out.Push(((v >> 16u64) & 0xFFu64) as U8)
-		out.Push(((v >> 24u64) & 0xFFu64) as U8)
-		out.Push(((v >> 32u64) & 0xFFu64) as U8)
-		out.Push(((v >> 40u64) & 0xFFu64) as U8)
-		out.Push(((v >> 48u64) & 0xFFu64) as U8)
-		out.Push(((v >> 56u64) & 0xFFu64) as U8)
+		return
 	}
+	if v < 65536 as U64 {
+		let tmp: Array[U8, 3] = [0xFC as U8, (v & 0xFFu64) as U8, ((v >> 8u64) & 0xFFu64) as U8]
+		out.AppendSlice(tmp.AsSlice())
+		return
+	}
+	if v < 16777216 as U64 {
+		let tmp: Array[U8, 4] = [
+			0xFD as U8, (v & 0xFFu64) as U8, ((v >> 8u64) & 0xFFu64) as U8,
+			((v >> 16u64) & 0xFFu64) as U8,
+		]
+		out.AppendSlice(tmp.AsSlice())
+		return
+	}
+	let tmp: Array[U8, 9] = [
+		0xFE as U8, (v & 0xFFu64) as U8, ((v >> 8u64) & 0xFFu64) as U8,
+		((v >> 16u64) & 0xFFu64) as U8, ((v >> 24u64) & 0xFFu64) as U8,
+		((v >> 32u64) & 0xFFu64) as U8, ((v >> 40u64) & 0xFFu64) as U8,
+		((v >> 48u64) & 0xFFu64) as U8, ((v >> 56u64) & 0xFFu64) as U8,
+	]
+	out.AppendSlice(tmp.AsSlice())
 }

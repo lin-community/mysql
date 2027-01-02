@@ -1,10 +1,15 @@
+//! Pure-Lin MySQL length-encoded readers/writers and 4-byte packet framing codec
+//! (single & multi-packet split / reassembly).
+//!
+//! This module is 100% target-independent (zero OS/network/FFI dependencies).
+
 /// Reads a MySQL length-encoded integer (`lenenc_int`) directly from `buf` at `pos`,
 /// returning `(value, nextPos)` with zero heap allocations.
 @Inline
 pub fun ReadLenEncIntSlice(buf: Slice[U8], pos: I64) -> struct(U64, I64) ! MysqlError {
 	let n = buf.Len()
 	if pos < 0 || pos >= n {
-		return .Err(MysqlError.New(.Protocol, "mysql: wire: unexpected EOF reading lenenc_int"))
+		return .Err(WireProtocolErr("mysql: wire: unexpected EOF reading lenenc_int"))
 	}
 	let first = buf[pos]
 	if first < 0xFB as U8 {
@@ -12,23 +17,23 @@ pub fun ReadLenEncIntSlice(buf: Slice[U8], pos: I64) -> struct(U64, I64) ! Mysql
 	}
 	if first == 0xFC as U8 {
 		if n - (pos + 1) < 2 {
-			return .Err(MysqlError.New(.Protocol, "mysql: wire: unexpected EOF reading U16"))
+			return .Err(WireProtocolErr("mysql: wire: unexpected EOF reading U16"))
 		}
 		return .Ok(.(ReadU16LeRaw(buf, pos + 1) as U64, pos + 3))
 	}
 	if first == 0xFD as U8 {
 		if n - (pos + 1) < 3 {
-			return .Err(MysqlError.New(.Protocol, "mysql: wire: unexpected EOF reading U24"))
+			return .Err(WireProtocolErr("mysql: wire: unexpected EOF reading U24"))
 		}
 		return .Ok(.(ReadU24LeRaw(buf, pos + 1) as U64, pos + 4))
 	}
 	if first == 0xFE as U8 {
 		if n - (pos + 1) < 8 {
-			return .Err(MysqlError.New(.Protocol, "mysql: wire: unexpected EOF reading U64"))
+			return .Err(WireProtocolErr("mysql: wire: unexpected EOF reading U64"))
 		}
 		return .Ok(.(ReadU64LeRaw(buf, pos + 1), pos + 9))
 	}
-	.Err(MysqlError.New(.Protocol, "mysql: wire: invalid lenenc_int prefix byte"))
+	.Err(WireProtocolErr("mysql: wire: invalid lenenc_int prefix byte"))
 }
 
 /// Reads a MySQL length-encoded integer (`lenenc_int`) starting at `pos`, returning `(value, nextPos)`.
@@ -59,14 +64,14 @@ pub fun WriteLenEncString(out: List[U8], s: String) {
 pub fun ReadLenEncSpan(buf: Slice[U8], pos: I64) -> struct(I64, I64, I64) ! MysqlError {
 	let blen = buf.Len()
 	if pos < 0 || pos >= blen {
-		return .Err(MysqlError.New(.Protocol, "mysql: wire: unexpected EOF reading lenenc_int"))
+		return .Err(WireProtocolErr("mysql: wire: unexpected EOF reading lenenc_int"))
 	}
 	let first = buf[pos]
 	if first < 0xFB as U8 {
 		let n = first as I64
 		let dataStart = pos + 1
 		if blen - dataStart < n {
-			return .Err(MysqlError.New(.Protocol, "mysql: wire: truncated lenenc_str payload"))
+			return .Err(WireProtocolErr("mysql: wire: truncated lenenc_str payload"))
 		}
 		return .Ok(.(dataStart, n, dataStart + n))
 	}
@@ -74,11 +79,11 @@ pub fun ReadLenEncSpan(buf: Slice[U8], pos: I64) -> struct(I64, I64, I64) ! Mysq
 	let lenU64 = lenRes.0
 	let dataStart = lenRes.1
 	if lenU64 > 0x7FFFFFFF as U64 {
-		return .Err(MysqlError.New(.LimitExceeded, "mysql: wire: lenenc_str exceeds supported buffer length"))
+		return .Err(WireLimitErr("mysql: wire: lenenc_str exceeds supported buffer length"))
 	}
 	let n = lenU64 as I64
 	if blen - dataStart < n {
-		return .Err(MysqlError.New(.Protocol, "mysql: wire: truncated lenenc_str payload"))
+		return .Err(WireProtocolErr("mysql: wire: truncated lenenc_str payload"))
 	}
 	.Ok(.(dataStart, n, dataStart + n))
 }
@@ -98,28 +103,31 @@ pub fun ReadLenEncBytes(buf: List[U8], pos: I64) -> struct(List[U8], I64) ! Mysq
 }
 
 /// Reads a length-encoded UTF-8/ASCII string at `pos`, returning `(str, nextPos)`.
+@Inline
 pub fun ReadLenEncString(buf: List[U8], pos: I64) -> struct(String, I64) ! MysqlError {
-	let r = try ReadLenEncRange(buf, pos)
-	if r.1 == r.0 {
+	let sl = buf.AsSlice()
+	let r = try ReadLenEncSpan(sl, pos)
+	if r.1 == 0 {
 		return .Ok(.("", r.2))
 	}
-	.Ok(.(String.FromBytes(buf[r.0..r.1]), r.2))
+	.Ok(.(String.FromBytes(sl[r.0..r.0 + r.1]), r.2))
 }
 
 /// Reads a NUL-terminated string starting at `pos`, returning `(str, nextPosAfterNul)`.
 pub fun ReadNulString(buf: List[U8], pos: I64) -> struct(String, I64) ! MysqlError {
 	let n = buf.Len()
 	if pos < 0 || pos >= n {
-		return .Err(MysqlError.New(.Protocol, "mysql: wire: unexpected EOF reading NUL-terminated string"))
+		return .Err(WireProtocolErr("mysql: wire: unexpected EOF reading NUL-terminated string"))
 	}
-	let nulIdx = FindNulSliceSwar(buf.AsSlice(), pos)
+	let sl = buf.AsSlice()
+	let nulIdx = FindNulSliceSwar(sl, pos)
 	if nulIdx < 0 {
-		return .Err(MysqlError.New(.Protocol, "mysql: wire: unterminated NUL string"))
+		return .Err(WireProtocolErr("mysql: wire: unterminated NUL string"))
 	}
 	let out = if nulIdx == pos {
 		""
 	} else {
-		String.FromBytes(buf[pos..nulIdx])
+		String.FromBytes(sl[pos..nulIdx])
 	}
 	.Ok(.(out, nulIdx + 1))
 }
@@ -141,6 +149,20 @@ pub struct PacketFrame {
 	pub payload: List[U8]
 }
 
+@Cold
+fun MultiPacketSeqErr(expected: U8, got: U8) -> MysqlError {
+	MysqlError.New(.Protocol, "mysql: packet: out-of-order multi-packet sequence: expected " +
+		FormatI64(expected as I64) + ", got " + FormatI64(got as I64))
+}
+
+@Cold
+fun MultiPacketLimitErr() -> MysqlError {
+	MysqlError.New(
+		.LimitExceeded,
+		"mysql: packet: multi-packet payload exceeds maximum size of " + FormatI64(DEFAULT_MAX_PAYLOAD_BYTES) + " bytes",
+	)
+}
+
 /// Appends framed MySQL packet(s) for `payload` into reusable buffer `out`, splitting at
 /// `maxChunk` bytes (and appending a trailing 0-byte frame when `payload.Len()` is a non-zero
 /// exact multiple of `maxChunk`). Zero allocations when `out` has sufficient capacity.
@@ -151,12 +173,17 @@ pub fun EncodePacketWithMaxChunkInto(out: List[U8], payload: Slice[U8], startSeq
 		maxChunk
 	}
 	let total = payload.Len()
-	if total == 0 {
-		out.Reserve(4)
-		out.Push(0u8)
-		out.Push(0u8)
-		out.Push(0u8)
-		out.Push(startSeqId)
+	// Single-frame fast path (covers virtually all MySQL packets < 16 MiB - 1).
+	if total < chunkLimit {
+		out.Reserve(4 + total)
+		let hdr: Array[U8, 4] = [
+			(total & 0xFF) as U8, ((total >> 8) & 0xFF) as U8, ((total >> 16) & 0xFF) as U8,
+			startSeqId,
+		]
+		out.AppendSlice(hdr.AsSlice())
+		if total > 0 {
+			out.AppendSlice(payload)
+		}
 		return
 	}
 
@@ -167,22 +194,23 @@ pub fun EncodePacketWithMaxChunkInto(out: List[U8], payload: Slice[U8], startSeq
 	for off < total {
 		let rem = total - off
 		let take = if rem > chunkLimit { chunkLimit } else { rem }
-		WriteU24Le(out, take as U32)
-		out.Push(seq)
+		let hdr: Array[U8, 4] = [
+			(take & 0xFF) as U8, ((take >> 8) & 0xFF) as U8, ((take >> 16) & 0xFF) as U8, seq,
+		]
+		out.AppendSlice(hdr.AsSlice())
 		out.AppendSlice(payload[off..off + take])
 		off += take
 		seq = (seq as I64 + 1 & 0xFF) as U8
 		if take == chunkLimit && off == total {
-			out.Push(0u8)
-			out.Push(0u8)
-			out.Push(0u8)
-			out.Push(seq)
+			let term: Array[U8, 4] = [0u8, 0u8, 0u8, seq]
+			out.AppendSlice(term.AsSlice())
 		}
 	}
 }
 
 /// Appends framed MySQL packet(s) for `payload` into reusable buffer `out` starting at
 /// `startSeqId` (splitting at `MAX_PACKET_LEN`). Zero allocations when `out` has capacity.
+@Inline
 pub fun EncodePacketInto(out: List[U8], payload: Slice[U8], startSeqId: U8) {
 	EncodePacketWithMaxChunkInto(out, payload, startSeqId, MAX_PACKET_LEN)
 }
@@ -196,8 +224,8 @@ pub fun EncodePacketWithMaxChunk(payload: List[U8], startSeqId: U8, maxChunk: I6
 		maxChunk
 	}
 	let total = payload.Len()
-	let cap = if total == 0 {
-		4
+	let cap = if total < chunkLimit {
+		4 + total
 	} else {
 		total + 4 * (total / chunkLimit + 1)
 	}
@@ -216,13 +244,13 @@ pub fun EncodePacket(payload: List[U8], startSeqId: U8) -> List[U8] {
 @Inline
 pub fun DecodePacketSpan(buf: Slice[U8], pos: I64) -> struct(U8, I64, I64, I64) ! MysqlError {
 	if pos < 0 || buf.Len() - pos < 4 {
-		return .Err(MysqlError.New(.Protocol, "mysql: packet: truncated 4-byte header"))
+		return .Err(WireProtocolErr("mysql: packet: truncated 4-byte header"))
 	}
 	let length = ReadU24LeRaw(buf, pos) as I64
 	let seqId = buf[pos + 3]
 	let dataStart = pos + 4
 	if buf.Len() - dataStart < length {
-		return .Err(MysqlError.New(.Protocol, "mysql: packet: truncated payload"))
+		return .Err(WireProtocolErr("mysql: packet: truncated payload"))
 	}
 	.Ok(.(seqId, dataStart, length, dataStart + length))
 }
@@ -246,30 +274,33 @@ pub fun DecodePacketPayloadWithMaxChunk(
 	} else {
 		maxChunk
 	}
-	let first = try DecodeSinglePacket(buf, pos)
-	let firstFrame = first.0
-	var curPos = first.1
-	var lastSeq = firstFrame.sequenceId
-	if firstFrame.payload.Len() < chunkLimit {
-		return .Ok(.(firstFrame.payload, lastSeq, curPos))
+	let sl = buf.AsSlice()
+	let firstSp = try DecodePacketSpan(sl, pos)
+	var lastSeq = firstSp.0
+	let firstLen = firstSp.2
+	var curPos = firstSp.3
+	let full = List[U8].WithCapacity(firstLen)
+	if firstLen > 0 {
+		full.AppendSlice(sl[firstSp.1..firstSp.1 + firstLen])
 	}
-	let full = firstFrame.payload
+	if firstLen < chunkLimit {
+		return .Ok(.(full, lastSeq, curPos))
+	}
 	for {
-		let res = try DecodeSinglePacket(buf, curPos)
-		let frame = res.0
+		let sp = try DecodePacketSpan(sl, curPos)
 		let expectedSeq = (lastSeq as I64 + 1 & 0xFF) as U8
-		if frame.sequenceId != expectedSeq {
-			return .Err(MysqlError.New(.Protocol, "mysql: packet: out-of-order multi-packet sequence: expected " +
-				FormatI64(expectedSeq as I64) + ", got " + FormatI64(frame.sequenceId as I64)))
+		if sp.0 != expectedSeq {
+			return .Err(MultiPacketSeqErr(expectedSeq, sp.0))
 		}
-		if full.Len() + frame.payload.Len() > DEFAULT_MAX_PAYLOAD_BYTES {
-			return .Err(MysqlError.New(.LimitExceeded, "mysql: packet: multi-packet payload exceeds maximum size of " +
-				FormatI64(DEFAULT_MAX_PAYLOAD_BYTES) + " bytes"))
+		if full.Len() + sp.2 > DEFAULT_MAX_PAYLOAD_BYTES {
+			return .Err(MultiPacketLimitErr())
 		}
-		curPos = res.1
-		lastSeq = frame.sequenceId
-		full.AppendAll(frame.payload)
-		if frame.payload.Len() < chunkLimit {
+		curPos = sp.3
+		lastSeq = sp.0
+		if sp.2 > 0 {
+			full.AppendSlice(sl[sp.1..sp.1 + sp.2])
+		}
+		if sp.2 < chunkLimit {
 			break
 		}
 	}
@@ -279,385 +310,4 @@ pub fun DecodePacketPayloadWithMaxChunk(
 /// Reassembles a logical MySQL packet payload using the standard `MAX_PACKET_LEN` (16 MiB - 1) boundary.
 pub fun DecodePacketPayload(buf: List[U8], pos: I64) -> struct(List[U8], U8, I64) ! MysqlError {
 	DecodePacketPayloadWithMaxChunk(buf, pos, MAX_PACKET_LEN)
-}
-
-// ============================================================================
-// Handshake, Authentication, OK / ERR / EOF, Column & Statement Packets
-// ============================================================================
-
-/// Parsed MySQL `Protocol::HandshakeV10` initial greeting sent by the server.
-pub struct InitialHandshakeV10 {
-	pub protocolVersion: U8
-	pub serverVersion: String
-	pub connectionId: U32
-	pub authPluginData: List[U8]
-	pub capabilityFlags: U32
-	pub characterSet: U8
-	pub statusFlags: U16
-	pub authPluginName: String
-}
-
-/// Parses a server `Protocol::HandshakeV10` packet payload.
-pub fun ParseInitialHandshakeV10(payload: List[U8]) -> InitialHandshakeV10 ! MysqlError {
-	if payload.Len() < 16 {
-		return .Err(MysqlError.New(.Protocol, "mysql: handshake: packet too short"))
-	}
-	let protoVer = payload[0]
-	if protoVer == 0xFF as U8 {
-		let errPkt = try ParseErrPacket(payload, true)
-		return .Err(MysqlError{
-			kind: .Server
-			code: errPkt.errorCode
-			sqlState: errPkt.sqlState
-			message: "mysql: server handshake error " + FormatU64(errPkt.errorCode as U64) + ": " + errPkt.message
-		})
-	}
-	if protoVer != 10 as U8 {
-		return .Err(MysqlError.New(.Unsupported, "mysql: handshake: unsupported protocol version " + FormatU64(protoVer as U64)))
-	}
-	let verRes = try ReadNulString(payload, 1)
-	let serverVersion = verRes.0
-	var pos = verRes.1
-
-	let connId = try ReadU32Le(payload, pos)
-	pos += 4
-
-	if pos + 9 > payload.Len() {
-		return .Err(MysqlError.New(.Protocol, "mysql: handshake: truncated auth_plugin_data_part_1"))
-	}
-	let nonce: List[U8] = []
-	var i: I64 = 0
-	for i < 8 {
-		nonce.Push(payload[pos + i])
-		i += 1
-	}
-	pos += 9 // 8 bytes part1 + 1 byte filler (0x00)
-
-	let capLow = try ReadU16Le(payload, pos)
-	pos += 2
-
-	var caps: U32 = capLow as U32
-	var charset: U8 = DEFAULT_CHARSET
-	var statusFlags: U16 = 0 as U16
-	var authPluginName = AUTH_PLUGIN_NATIVE
-
-	if pos < payload.Len() {
-		if pos + 16 > payload.Len() {
-			return .Err(MysqlError.New(.Protocol, "mysql: handshake: truncated extended handshake fields"))
-		}
-		charset = payload[pos]
-		pos += 1
-		statusFlags = try ReadU16Le(payload, pos)
-		pos += 2
-		let capHigh = try ReadU16Le(payload, pos)
-		pos += 2
-		caps = (capLow as U32) | ((capHigh as U32) << (16 as U32))
-
-		let authDataLen = payload[pos] as I64
-		pos += 1
-		pos += 10 // reserved 10 zero bytes
-
-		if (caps & CLIENT_SECURE_CONNECTION) != 0 as U32 {
-			var part2Len: I64 = 0
-			if authDataLen > 0 {
-				part2Len = authDataLen - 8
-				if part2Len < 13 {
-					part2Len = 13
-				}
-			} else if (caps & CLIENT_PLUGIN_AUTH) == 0 as U32 {
-				part2Len = 13
-			}
-			if pos + part2Len > payload.Len() {
-				part2Len = payload.Len() - pos
-			}
-			if part2Len > 0 {
-				// Strip trailing NUL byte (MySQL sends 12 salt bytes + 0x00 terminator = 13 bytes).
-				var saltCopyLen = part2Len
-				if saltCopyLen > 0 && payload[pos + saltCopyLen - 1] == 0 as U8 {
-					saltCopyLen -= 1
-				}
-				var j: I64 = 0
-				for j < saltCopyLen {
-					nonce.Push(payload[pos + j])
-					j += 1
-				}
-				pos += part2Len
-			}
-		}
-
-		if (caps & CLIENT_PLUGIN_AUTH) != 0 as U32 && pos < payload.Len() {
-			match ReadNulString(payload, pos) {
-				.Ok(res) => {
-					authPluginName = res.0
-				}
-				.Err(_) => {
-					authPluginName = BytesToString(SliceBytes(payload, pos, payload.Len()))
-				}
-			}
-		}
-	}
-
-	.Ok(InitialHandshakeV10{
-		protocolVersion: protoVer
-		serverVersion: serverVersion
-		connectionId: connId
-		authPluginData: nonce
-		capabilityFlags: caps
-		characterSet: charset
-		statusFlags: statusFlags
-		authPluginName: authPluginName
-	})
-}
-
-/// Client `Protocol::HandshakeResponse41` packet.
-pub struct HandshakeResponse41 {
-	pub capabilityFlags: U32
-	pub maxPacketSize: U32
-	pub characterSet: U8
-	pub username: String
-	pub authResponse: List[U8]
-	pub database: String
-	pub authPluginName: String
-}
-
-/// Serializes a `HandshakeResponse41` payload ready for packet framing.
-pub fun EncodeHandshakeResponse41(resp: HandshakeResponse41) -> List[U8] {
-	let out: List[U8] = []
-	WriteU32Le(out, resp.capabilityFlags)
-	WriteU32Le(out, resp.maxPacketSize)
-	out.Push(resp.characterSet)
-	var i: I64 = 0
-	for i < 23 {
-		out.Push(0 as U8)
-		i += 1
-	}
-	WriteNulString(out, resp.username)
-	if (resp.capabilityFlags & CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA) != 0 as U32 {
-		WriteLenEncBytes(out, resp.authResponse)
-	} else if (resp.capabilityFlags & CLIENT_SECURE_CONNECTION) != 0 as U32 {
-		out.Push(resp.authResponse.Len() as U8)
-		i = 0
-		for i < resp.authResponse.Len() {
-			out.Push(resp.authResponse[i])
-			i += 1
-		}
-	} else {
-		i = 0
-		for i < resp.authResponse.Len() {
-			out.Push(resp.authResponse[i])
-			i += 1
-		}
-		out.Push(0 as U8)
-	}
-	if (resp.capabilityFlags & CLIENT_CONNECT_WITH_DB) != 0 as U32 {
-		WriteNulString(out, resp.database)
-	}
-	if (resp.capabilityFlags & CLIENT_PLUGIN_AUTH) != 0 as U32 {
-		WriteNulString(out, resp.authPluginName)
-	}
-	out
-}
-
-/// Parsed `Protocol::AuthSwitchRequest` (`0xFE`) packet.
-pub struct AuthSwitchRequest {
-	pub pluginName: String
-	pub authPluginData: List[U8]
-}
-
-/// Parses an `AuthSwitchRequest` payload starting with `0xFE`.
-pub fun ParseAuthSwitchRequest(payload: List[U8]) -> AuthSwitchRequest ! MysqlError {
-	if payload.Len() < 1 || payload[0] != 0xFE as U8 {
-		return .Err(MysqlError.New(.Protocol, "mysql: auth: expected 0xFE AuthSwitchRequest header"))
-	}
-	if payload.Len() == 1 {
-		let empty: List[U8] = []
-		return .Ok(AuthSwitchRequest{ pluginName: ""; authPluginData: empty })
-	}
-	let nameRes = try ReadNulString(payload, 1)
-	let pluginName = nameRes.0
-	let dataStart = nameRes.1
-	var dataEnd = payload.Len()
-	if dataEnd > dataStart && payload[dataEnd - 1] == 0 as U8 {
-		dataEnd -= 1
-	}
-	let nonce = SliceBytes(payload, dataStart, dataEnd)
-	.Ok(AuthSwitchRequest{ pluginName: pluginName; authPluginData: nonce })
-}
-
-/// Parsed `Protocol::AuthMoreData` (`0x01`) packet.
-pub struct AuthMoreData {
-	pub data: List[U8]
-}
-
-/// Parses an `AuthMoreData` payload starting with `0x01`.
-pub fun ParseAuthMoreData(payload: List[U8]) -> AuthMoreData ! MysqlError {
-	if payload.Len() < 1 || payload[0] != 0x01 as U8 {
-		return .Err(MysqlError.New(.Protocol, "mysql: auth: expected 0x01 AuthMoreData header"))
-	}
-	.Ok(AuthMoreData{ data: SliceBytes(payload, 1, payload.Len()) })
-}
-
-/// Parsed MySQL `OK_Packet` (`0x00` or `0xFE` when `CLIENT_DEPRECATE_EOF` is active).
-pub struct OkPacket {
-	pub affectedRows: U64
-	pub lastInsertId: U64
-	pub statusFlags: U16
-	pub warnings: U16
-	pub info: String
-}
-
-/// Parses an `OK_Packet` payload.
-pub fun ParseOkPacket(payload: List[U8], protocol41: Bool) -> OkPacket ! MysqlError {
-	if payload.Len() < 3 || (payload[0] != 0x00 as U8 && payload[0] != 0xFE as U8) {
-		return .Err(MysqlError.New(.Protocol, "mysql: ok: invalid OK packet header"))
-	}
-	let affRes = try ReadLenEncInt(payload, 1)
-	let affectedRows = affRes.0
-	let idRes = try ReadLenEncInt(payload, affRes.1)
-	let lastInsertId = idRes.0
-	var pos = idRes.1
-
-	var statusFlags: U16 = 0 as U16
-	var warnings: U16 = 0 as U16
-	if protocol41 {
-		statusFlags = try ReadU16Le(payload, pos)
-		pos += 2
-		warnings = try ReadU16Le(payload, pos)
-		pos += 2
-	}
-	let info = if pos < payload.Len() {
-		String.FromBytes(payload[pos..payload.Len()])
-	} else {
-		""
-	}
-	.Ok(OkPacket{
-		affectedRows: affectedRows
-		lastInsertId: lastInsertId
-		statusFlags: statusFlags
-		warnings: warnings
-		info: info
-	})
-}
-
-/// Parsed MySQL `ERR_Packet` (`0xFF`).
-pub struct ErrPacket {
-	pub errorCode: U16
-	pub sqlState: String
-	pub message: String
-}
-
-/// Parses an `ERR_Packet` payload.
-pub fun ParseErrPacket(payload: List[U8], protocol41: Bool) -> ErrPacket ! MysqlError {
-	if payload.Len() < 3 || payload[0] != 0xFF as U8 {
-		return .Err(MysqlError.New(.Protocol, "mysql: err: invalid ERR packet header"))
-	}
-	let code = try ReadU16Le(payload, 1)
-	var pos: I64 = 3
-	var sqlState = ""
-	if protocol41 && payload.Len() - pos >= 6 && payload[pos] == b'#' {
-		sqlState = String.FromBytes(payload[pos + 1..pos + 6])
-		pos += 6
-	}
-	let msg = if pos < payload.Len() {
-		String.FromBytes(payload[pos..payload.Len()])
-	} else {
-		""
-	}
-	.Ok(ErrPacket{ errorCode: code; sqlState: sqlState; message: msg })
-}
-
-/// Parsed MySQL `EOF_Packet` (`0xFE`, 5 bytes).
-pub struct EofPacket {
-	pub warnings: U16
-	pub statusFlags: U16
-}
-
-/// Parses an `EOF_Packet` payload.
-pub fun ParseEofPacket(payload: List[U8]) -> EofPacket ! MysqlError {
-	if payload.Len() < 5 || payload[0] != 0xFE as U8 {
-		return .Err(MysqlError.New(.Protocol, "mysql: eof: invalid EOF packet"))
-	}
-	let warnings = try ReadU16Le(payload, 1)
-	let statusFlags = try ReadU16Le(payload, 3)
-	.Ok(EofPacket{ warnings: warnings; statusFlags: statusFlags })
-}
-
-/// Parsed MySQL `Protocol::ColumnDefinition41` packet.
-pub struct ColumnDefinition41 {
-	pub catalog: String
-	pub schema: String
-	pub table: String
-	pub orgTable: String
-	pub name: String
-	pub orgName: String
-	pub characterSet: U16
-	pub columnLength: U32
-	pub columnType: U8
-	pub flags: U16
-	pub decimals: U8
-}
-
-/// Parses a `ColumnDefinition41` payload.
-pub fun ParseColumnDefinition41(payload: List[U8]) -> ColumnDefinition41 ! MysqlError {
-	let r0 = try ReadLenEncString(payload, 0)
-	let r1 = try ReadLenEncString(payload, r0.1)
-	let r2 = try ReadLenEncString(payload, r1.1)
-	let r3 = try ReadLenEncString(payload, r2.1)
-	let r4 = try ReadLenEncString(payload, r3.1)
-	let r5 = try ReadLenEncString(payload, r4.1)
-	let fixedRes = try ReadLenEncInt(payload, r5.1)
-	let fixedLen = fixedRes.0
-	var pos = fixedRes.1
-	if fixedLen < 12 as U64 || payload.Len() - pos < 12 {
-		return .Err(MysqlError.New(.Protocol, "mysql: coldef: truncated fixed-length fields"))
-	}
-	let charset = try ReadU16Le(payload, pos)
-	pos += 2
-	let colLen = try ReadU32Le(payload, pos)
-	pos += 4
-	let colType = payload[pos]
-	pos += 1
-	let flags = try ReadU16Le(payload, pos)
-	pos += 2
-	let decimals = payload[pos]
-
-	.Ok(ColumnDefinition41{
-		catalog: r0.0
-		schema: r1.0
-		table: r2.0
-		orgTable: r3.0
-		name: r4.0
-		orgName: r5.0
-		characterSet: charset
-		columnLength: colLen
-		columnType: colType
-		flags: flags
-		decimals: decimals
-	})
-}
-
-/// Parsed `COM_STMT_PREPARE_OK` packet (`0x00`).
-pub struct StmtPrepareOk {
-	pub statementId: U32
-	pub numColumns: U16
-	pub numParams: U16
-	pub warningCount: U16
-}
-
-/// Parses a `COM_STMT_PREPARE_OK` packet payload.
-pub fun ParseStmtPrepareOk(payload: List[U8]) -> StmtPrepareOk ! MysqlError {
-	if payload.Len() < 12 || payload[0] != 0x00 as U8 {
-		return .Err(MysqlError.New(.Protocol, "mysql: stmt: invalid COM_STMT_PREPARE_OK packet"))
-	}
-	let stmtId = try ReadU32Le(payload, 1)
-	let numCols = try ReadU16Le(payload, 5)
-	let numParams = try ReadU16Le(payload, 7)
-	// payload[9] is reserved filler (0x00)
-	let warnings = try ReadU16Le(payload, 10)
-	.Ok(StmtPrepareOk{
-		statementId: stmtId
-		numColumns: numCols
-		numParams: numParams
-		warningCount: warnings
-	})
 }

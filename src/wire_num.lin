@@ -1,0 +1,583 @@
+//! Pure-Lin ASCII / SWAR string scanners and zero-allocation numeric parsers & formatters
+//! for MySQL wire protocol codecs.
+//!
+//! This module is 100% target-independent (zero OS/network/FFI dependencies).
+
+import core.mem
+
+// ============================================================================
+// ASCII & SWAR String Helpers
+// ============================================================================
+
+fun AsciiTrim(s: String) -> String {
+	var start: I64 = 0
+	var end = s.Len()
+	for start < end {
+		let b = s.ByteAt(start)
+		if b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' {
+			start += 1
+		} else {
+			break
+		}
+	}
+	for end > start {
+		let b = s.ByteAt(end - 1)
+		if b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' {
+			end -= 1
+		} else {
+			break
+		}
+	}
+	s.Slice(start, end)
+}
+
+fun AsciiLower(s: String) -> String {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b >= b'A' && b <= b'Z' {
+			sb.AppendByte((b as I64 + 32) as U8)
+		} else {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+@When(BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64)
+@NoGC
+fun FindNulSliceSwarLong(s: Slice[U8], start: I64) -> I64 {
+	let n = s.Len()
+	var i = start
+	fixed (s) {
+		// SAFETY: `fixed (s)` pins `s`; loop guard `i + 8 <= n == s.Len()` guarantees 8 readable bytes at `p + i`.
+		unsafe {
+			let p = s.AsPtr()
+			let loMask: U64 = 0x0101010101010101u64
+			let hiMask: U64 = 0x8080808080808080u64
+			for i + 8 <= n {
+				let w = mem.ReadUnaligned[U64]((p + i) as *U64)
+				if (w - loMask & ~w & hiMask) != 0u64 {
+					break
+				}
+				i += 8
+			}
+		}
+	}
+	for i < n {
+		if s[i] == 0u8 {
+			return i
+		}
+		i += 1
+	}
+	-1
+}
+
+@When(BuildTarget.ARCH != .X86_64 && BuildTarget.ARCH != .AArch64)
+@NoGC
+fun FindNulSliceSwarLong(s: Slice[U8], start: I64) -> I64 {
+	let n = s.Len()
+	var i = start
+	for i < n {
+		if s[i] == 0u8 {
+			return i
+		}
+		i += 1
+	}
+	-1
+}
+
+@NoGC
+fun FindNulSliceSwar(s: Slice[U8], start: I64) -> I64 {
+	let n = s.Len()
+	if start < 0 || start >= n {
+		return -1
+	}
+	var i = start
+	// Check first 8 bytes scalar to avoid GC-pin overhead on short strings (e.g. server versions, plugin names).
+	let shortEnd = if start + 8 < n { start + 8 } else { n }
+	for i < shortEnd {
+		if s[i] == 0u8 {
+			return i
+		}
+		i += 1
+	}
+	if n - i >= 8 {
+		return FindNulSliceSwarLong(s, i)
+	}
+	for i < n {
+		if s[i] == 0u8 {
+			return i
+		}
+		i += 1
+	}
+	-1
+}
+
+fun HasNulByte(s: String) -> Bool {
+	FindNulSliceSwar(s.Bytes(), 0) >= 0
+}
+
+/// Compares two ASCII strings case-insensitively without allocating.
+pub fun AsciiEqualFold(a: String, b: String) -> Bool {
+	if a.Len() != b.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < a.Len() {
+		var ca = a.ByteAt(i)
+		var cb = b.ByteAt(i)
+		if ca >= b'A' && ca <= b'Z' {
+			ca = (ca as I64 + 32) as U8
+		}
+		if cb >= b'A' && cb <= b'Z' {
+			cb = (cb as I64 + 32) as U8
+		}
+		if ca != cb {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+// ============================================================================
+// Zero-Allocation Numeric Parsing & Formatting Helpers
+// ============================================================================
+
+@Inline
+@NoGC
+fun IsAsciiSpace(b: U8) -> Bool {
+	b == b' ' || b == b'\t' || b == b'\r' || b == b'\n'
+}
+
+@Inline
+@NoGC
+fun Pow10Small(exp: I64) -> F64 {
+	if exp == 0 {
+		return 1.0
+	}
+	if exp == 1 {
+		return 10.0
+	}
+	if exp == 2 {
+		return 100.0
+	}
+	if exp == 3 {
+		return 1000.0
+	}
+	if exp == 4 {
+		return 10000.0
+	}
+	if exp == 5 {
+		return 100000.0
+	}
+	if exp == 6 {
+		return 1000000.0
+	}
+	Pow10F64(exp)
+}
+
+@NoGC
+fun Pow10F64(exp: I64) -> F64 {
+	var e = exp
+	var base = 10.0
+	var res = 1.0
+	for e > 0 {
+		if (e & 1) != 0 {
+			res *= base
+		}
+		base *= base
+		e = e >> 1
+	}
+	res
+}
+
+@Cold
+@NoGC
+fun ParseU64SliceSlow(buf: Slice[U8], start: I64, end: I64) -> ?U64 {
+	var lo = start
+	var hi = end
+	for lo < hi && IsAsciiSpace(buf[lo]) {
+		lo += 1
+	}
+	for hi > lo && IsAsciiSpace(buf[hi - 1]) {
+		hi -= 1
+	}
+	if lo >= hi {
+		return .None
+	}
+	var i = lo
+	if buf[i] == b'+' {
+		i += 1
+		if i >= hi {
+			return .None
+		}
+	}
+	var acc: U64 = 0u64
+	let maxDiv10: U64 = 1844674407370955161u64
+	let maxMod10: U64 = 5u64
+	for i < hi {
+		let b = buf[i]
+		if b < b'0' || b > b'9' {
+			return .None
+		}
+		let d = (b - b'0') as U64
+		if acc > maxDiv10 || (acc == maxDiv10 && d > maxMod10) {
+			return .None
+		}
+		acc = acc * 10u64 + d
+		i += 1
+	}
+	.Some(acc)
+}
+
+/// Parses a base-10 unsigned 64-bit integer directly from `buf[start..end]` without allocating.
+@Inline
+@NoGC
+fun ParseU64Slice(buf: Slice[U8], start: I64, end: I64) -> ?U64 {
+	let n = end - start
+	if start < 0 || n <= 0 || end > buf.Len() {
+		return .None
+	}
+	let first = buf[start]
+	if n <= 19 && first >= b'0' && first <= b'9' {
+		var acc: U64 = (first - b'0') as U64
+		var j = start + 1
+		for j < end {
+			let b = buf[j]
+			if b < b'0' || b > b'9' {
+				return ParseU64SliceSlow(buf, start, end)
+			}
+			acc = acc * 10u64 + (b - b'0') as U64
+			j += 1
+		}
+		return .Some(acc)
+	}
+	ParseU64SliceSlow(buf, start, end)
+}
+
+/// Parses a base-10 unsigned 64-bit integer directly from `buf[start..end]` without allocating.
+fun ParseU64Bytes(buf: List[U8], start: I64, end: I64) -> ?U64 {
+	ParseU64Slice(buf.AsSlice(), start, end)
+}
+
+/// Parses a base-10 unsigned 64-bit integer string.
+pub fun ParseU64String(s: String) -> ?U64 {
+	ParseU64Slice(s.Bytes(), 0, s.Len())
+}
+
+@Cold
+@NoGC
+fun ParseI64SliceSlow(buf: Slice[U8], start: I64, end: I64) -> ?I64 {
+	var lo = start
+	var hi = end
+	for lo < hi && IsAsciiSpace(buf[lo]) {
+		lo += 1
+	}
+	for hi > lo && IsAsciiSpace(buf[hi - 1]) {
+		hi -= 1
+	}
+	if lo >= hi {
+		return .None
+	}
+	var i = lo
+	var neg = false
+	let first = buf[i]
+	if first == b'-' {
+		neg = true
+		i += 1
+	} else if first == b'+' {
+		i += 1
+	}
+	if i >= hi {
+		return .None
+	}
+	let maxDiv10: U64 = 922337203685477580u64
+	let maxMod10: U64 = if neg { 8u64 } else { 7u64 }
+	var acc: U64 = 0u64
+	for i < hi {
+		let b = buf[i]
+		if b < b'0' || b > b'9' {
+			return .None
+		}
+		let d = (b - b'0') as U64
+		if acc > maxDiv10 || (acc == maxDiv10 && d > maxMod10) {
+			return .None
+		}
+		acc = acc * 10u64 + d
+		i += 1
+	}
+	if neg {
+		if acc == 9223372036854775808u64 {
+			return .Some(0x8000000000000000u64 as I64)
+		}
+		return .Some(0 - acc as I64)
+	}
+	.Some(acc as I64)
+}
+
+/// Parses a base-10 signed 64-bit integer (including `I64_MIN`) directly from `buf[start..end]`.
+@Inline
+@NoGC
+fun ParseI64Slice(buf: Slice[U8], start: I64, end: I64) -> ?I64 {
+	let n = end - start
+	if start < 0 || n <= 0 || end > buf.Len() {
+		return .None
+	}
+	let first = buf[start]
+	if n <= 18 && first >= b'0' && first <= b'9' {
+		var acc: I64 = (first - b'0') as I64
+		var j = start + 1
+		for j < end {
+			let b = buf[j]
+			if b < b'0' || b > b'9' {
+				return ParseI64SliceSlow(buf, start, end)
+			}
+			acc = acc * 10 + (b - b'0') as I64
+			j += 1
+		}
+		return .Some(acc)
+	}
+	ParseI64SliceSlow(buf, start, end)
+}
+
+/// Parses a base-10 signed 64-bit integer (including `I64_MIN`) directly from `buf[start..end]`.
+fun ParseI64Bytes(buf: List[U8], start: I64, end: I64) -> ?I64 {
+	ParseI64Slice(buf.AsSlice(), start, end)
+}
+
+/// Parses a base-10 signed 64-bit integer string (including `I64_MIN`).
+pub fun ParseI64String(s: String) -> ?I64 {
+	ParseI64Slice(s.Bytes(), 0, s.Len())
+}
+
+@Cold
+@NoGC
+fun ParseF64Exponent(buf: Slice[U8], start: I64, hi: I64) -> ?I64 {
+	var i = start
+	var expNeg = false
+	if i < hi && buf[i] == b'-' {
+		expNeg = true
+		i += 1
+	} else if i < hi && buf[i] == b'+' {
+		i += 1
+	}
+	var expVal: I64 = 0
+	var expDigits: I64 = 0
+	for i < hi {
+		let b = buf[i]
+		if b < b'0' || b > b'9' {
+			return .None
+		}
+		expDigits += 1
+		if expVal < 10000 {
+			expVal = expVal * 10 + (b - b'0') as I64
+		}
+		i += 1
+	}
+	if expDigits == 0 {
+		return .None
+	}
+	.Some(if expNeg { 0 - expVal } else { expVal })
+}
+
+@Cold
+@NoGC
+fun ScaleF64ByPow10(val0: F64, netExp: I64) -> F64 {
+	var val = val0
+	if netExp > 0 {
+		var rem = netExp
+		for rem > 0 {
+			let step = if rem > 300 { 300 } else { rem }
+			val *= Pow10F64(step)
+			rem -= step
+		}
+	} else if netExp < 0 {
+		var rem = 0 - netExp
+		for rem > 0 {
+			let step = if rem > 300 { 300 } else { rem }
+			val /= Pow10F64(step)
+			rem -= step
+		}
+	}
+	val
+}
+
+@Cold
+@NoGC
+fun ParseF64SliceSlow(buf: Slice[U8], start: I64, end: I64) -> ?F64 {
+	var lo = start
+	var hi = end
+	for lo < hi && IsAsciiSpace(buf[lo]) {
+		lo += 1
+	}
+	for hi > lo && IsAsciiSpace(buf[hi - 1]) {
+		hi -= 1
+	}
+	if lo >= hi {
+		return .None
+	}
+	var i = lo
+	var neg = false
+	let first = buf[i]
+	if first == b'-' {
+		neg = true
+		i += 1
+	} else if first == b'+' {
+		i += 1
+	}
+	if i >= hi {
+		return .None
+	}
+
+	var digits: I64 = 0
+	var sigDigits: I64 = 0
+	var intAcc: U64 = 0u64
+	var fracScale: I64 = 0
+	var extraIntExp: I64 = 0
+	var seenDot = false
+
+	for i < hi {
+		let b = buf[i]
+		if b >= b'0' && b <= b'9' {
+			digits += 1
+			let d = (b - b'0') as U64
+			if sigDigits == 0 && d == 0u64 {
+				if seenDot {
+					fracScale += 1
+				}
+			} else if sigDigits < 19 {
+				sigDigits += 1
+				intAcc = intAcc * 10u64 + d
+				if seenDot {
+					fracScale += 1
+				}
+			} else if !seenDot {
+				extraIntExp += 1
+			}
+			i += 1
+		} else if b == b'.' && !seenDot {
+			seenDot = true
+			i += 1
+		} else {
+			break
+		}
+	}
+	if digits == 0 {
+		return .None
+	}
+
+	var expVal: I64 = 0
+	if i < hi && (buf[i] == b'e' || buf[i] == b'E') {
+		match ParseF64Exponent(buf, i + 1, hi) {
+			.Some(ev) => {
+				expVal = ev
+				i = hi
+			}
+			.None => return .None
+		}
+	}
+	if i != hi {
+		return .None
+	}
+
+	var val = ScaleF64ByPow10(intAcc as F64, expVal + extraIntExp - fracScale)
+	if neg {
+		if val == 0.0 {
+			return .Some(F64FromBits(0x8000000000000000u64))
+		}
+		val = 0.0 - val
+	}
+	.Some(val)
+}
+
+/// Parses a base-10 floating-point number directly from `buf[start..end]` without allocating.
+@Inline
+@NoGC
+fun ParseF64Slice(buf: Slice[U8], start: I64, end: I64) -> ?F64 {
+	let n = end - start
+	if start < 0 || n <= 0 || end > buf.Len() {
+		return .None
+	}
+	// Hot fast path: unpadded non-negative decimal <= 18 chars without exponent (e.g. "19.95").
+	let first = buf[start]
+	if n <= 18 && first >= b'0' && first <= b'9' {
+		var intAcc: U64 = (first - b'0') as U64
+		var fracScale: I64 = 0
+		var seenDot = false
+		var j = start + 1
+		for j < end {
+			let b = buf[j]
+			if b >= b'0' && b <= b'9' {
+				intAcc = intAcc * 10u64 + (b - b'0') as U64
+				if seenDot {
+					fracScale += 1
+				}
+				j += 1
+			} else if b == b'.' && !seenDot {
+				seenDot = true
+				j += 1
+			} else {
+				return ParseF64SliceSlow(buf, start, end)
+			}
+		}
+		let v = intAcc as F64
+		return .Some(if fracScale == 0 {
+			v
+		} else {
+			v / Pow10Small(fracScale)
+		})
+	}
+	ParseF64SliceSlow(buf, start, end)
+}
+
+/// Parses a base-10 floating-point number directly from `buf[start..end]` without allocating.
+fun ParseF64Bytes(buf: List[U8], start: I64, end: I64) -> ?F64 {
+	ParseF64Slice(buf.AsSlice(), start, end)
+}
+
+/// Parses a base-10 floating-point string (supporting optional sign, decimal point, and exponent).
+pub fun ParseF64String(s: String) -> ?F64 {
+	ParseF64Slice(s.Bytes(), 0, s.Len())
+}
+
+fun FormatU64(v: U64) -> String {
+	if v == 0u64 {
+		return "0"
+	}
+	var digits = Array[U8, 20].Zero()
+	var pos: I64 = 20
+	var cur = v
+	for cur > 0u64 {
+		pos -= 1
+		digits[pos] = (b'0' as I64 + (cur % 10u64) as I64) as U8
+		cur = cur / 10u64
+	}
+	String.FromBytes(digits[pos..20])
+}
+
+fun FormatI64(v: I64) -> String {
+	if v >= 0 {
+		return FormatU64(v as U64)
+	}
+	let uv = v as U64
+	if uv == 0x8000000000000000u64 {
+		return "-9223372036854775808"
+	}
+	"-" + FormatU64((0 - v) as U64)
+}
+
+fun FormatPadDigits(v: I64, width: I64) -> String {
+	let raw = FormatI64(v)
+	let sb = StringBuilder.New()
+	var pad = width - raw.Len()
+	for pad > 0 {
+		sb.AppendByte(b'0')
+		pad -= 1
+	}
+	sb.Append(raw)
+	sb.Build()
+}

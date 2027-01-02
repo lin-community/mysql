@@ -180,20 +180,28 @@ def MysqlValue {
 	}
 }
 
-fun IsBinaryColumn(col: ColumnDefinition41) -> Bool {
-	if col.columnType == MYSQL_TYPE_BIT || col.columnType == MYSQL_TYPE_GEOMETRY {
+@Inline
+fun IsBinaryColumnType(ct: U8, charset: U16) -> Bool {
+	if ct == MYSQL_TYPE_BIT || ct == MYSQL_TYPE_GEOMETRY {
 		return true
 	}
-	if col.characterSet == CHARSET_BINARY as U16 {
-		if col.columnType == MYSQL_TYPE_TINY_BLOB ||
-				col.columnType == MYSQL_TYPE_MEDIUM_BLOB ||
-				col.columnType == MYSQL_TYPE_LONG_BLOB || col.columnType == MYSQL_TYPE_BLOB ||
-				col.columnType == MYSQL_TYPE_VAR_STRING || col.columnType == MYSQL_TYPE_STRING ||
-				col.columnType == MYSQL_TYPE_VARCHAR {
+	if charset == CHARSET_BINARY as U16 {
+		if ct == MYSQL_TYPE_TINY_BLOB || ct == MYSQL_TYPE_MEDIUM_BLOB ||
+				ct == MYSQL_TYPE_LONG_BLOB || ct == MYSQL_TYPE_BLOB ||
+				ct == MYSQL_TYPE_VAR_STRING || ct == MYSQL_TYPE_STRING || ct == MYSQL_TYPE_VARCHAR {
 			return true
 		}
 	}
 	false
+}
+
+fun IsBinaryColumn(col: ColumnDefinition41) -> Bool {
+	IsBinaryColumnType(col.columnType, col.characterSet)
+}
+
+@Cold
+fun TextRowTrailingErr(extra: I64) -> MysqlError {
+	MysqlError.New(.Protocol, "mysql: text row: unexpected trailing bytes (" + FormatI64(extra) + " extra)")
 }
 
 /// Zero-allocation byte span for a single field inside a MySQL text-protocol `ResultsetRow`.
@@ -211,7 +219,7 @@ pub struct MysqlFieldSpan {
 /// Enforces overflow-safe length bounds, `0xFB` SQL `NULL` handling, and rejects trailing bytes.
 pub fun DecodeTextRowSpansInto(payload: Slice[U8], numCols: I64, dst: List[MysqlFieldSpan]) -> Unit ! MysqlError {
 	if numCols < 0 {
-		return .Err(MysqlError.New(.Protocol, "mysql: text row: negative column count"))
+		return .Err(WireProtocolErr("mysql: text row: negative column count"))
 	}
 	dst.Clear()
 	if dst.Cap() < numCols {
@@ -222,14 +230,14 @@ pub fun DecodeTextRowSpansInto(payload: Slice[U8], numCols: I64, dst: List[Mysql
 	var i: I64 = 0
 	for i < numCols {
 		if pos >= plen {
-			return .Err(MysqlError.New(.Protocol, "mysql: text row: unexpected end of row payload"))
+			return .Err(WireProtocolErr("mysql: text row: unexpected end of row payload"))
 		}
 		let first = payload[pos]
 		if first < 0xFB as U8 {
 			let flen = first as I64
 			let start = pos + 1
 			if plen - start < flen {
-				return .Err(MysqlError.New(.Protocol, "mysql: wire: truncated lenenc_str payload"))
+				return .Err(WireProtocolErr("mysql: wire: truncated lenenc_str payload"))
 			}
 			dst.Push(MysqlFieldSpan{ start: start; len: flen })
 			pos = start + flen
@@ -248,9 +256,18 @@ pub fun DecodeTextRowSpansInto(payload: Slice[U8], numCols: I64, dst: List[Mysql
 		i += 1
 	}
 	if pos != plen {
-		return .Err(MysqlError.New(.Protocol, "mysql: text row: unexpected trailing bytes (" + FormatI64(plen - pos) + " extra)"))
+		return .Err(TextRowTrailingErr(plen - pos))
 	}
 	.Ok(.())
+}
+
+@Inline
+fun SliceTextValue(payload: Slice[U8], start: I64, end: I64) -> MysqlValue {
+	MysqlValue.Text(if end == start {
+		""
+	} else {
+		String.FromBytes(payload[start..end])
+	})
 }
 
 /// Decodes a MySQL text-protocol `ResultsetRow` packet into reusable `dst` according to column metadata.
@@ -269,7 +286,7 @@ pub fun DecodeTextRowInto(
 	var i: I64 = 0
 	for i < numCols {
 		if pos >= plen {
-			return .Err(MysqlError.New(.Protocol, "mysql: text row: unexpected end of row payload"))
+			return .Err(WireProtocolErr("mysql: text row: unexpected end of row payload"))
 		}
 		let first = payload[pos]
 		if first == 0xFB as U8 {
@@ -284,7 +301,7 @@ pub fun DecodeTextRowInto(
 			flen = first as I64
 			start = pos + 1
 			if plen - start < flen {
-				return .Err(MysqlError.New(.Protocol, "mysql: wire: truncated lenenc_str payload"))
+				return .Err(WireProtocolErr("mysql: wire: truncated lenenc_str payload"))
 			}
 			pos = start + flen
 		} else {
@@ -295,51 +312,38 @@ pub fun DecodeTextRowInto(
 		}
 		let end = start + flen
 		let col = columns[i]
-		let isUnsigned = (col.flags & COL_FLAG_UNSIGNED) != 0 as U16
 		let ct = col.columnType
 
-		if ct == MYSQL_TYPE_TINY || ct == MYSQL_TYPE_SHORT || ct == MYSQL_TYPE_INT24 ||
+		if ct > MYSQL_TYPE_YEAR {
+			if IsBinaryColumnType(ct, col.characterSet) {
+				let out = List[U8].WithCapacity(flen)
+				if flen > 0 {
+					out.AppendSlice(payload[start..end])
+				}
+				dst.Push(MysqlValue.Bytes(out))
+			} else {
+				dst.Push(SliceTextValue(payload, start, end))
+			}
+		} else if ct == MYSQL_TYPE_TINY || ct == MYSQL_TYPE_SHORT || ct == MYSQL_TYPE_INT24 ||
 				ct == MYSQL_TYPE_LONG || ct == MYSQL_TYPE_LONGLONG || ct == MYSQL_TYPE_YEAR {
-			if isUnsigned {
+			if (col.flags & COL_FLAG_UNSIGNED) != 0 as U16 {
 				match ParseU64Slice(payload, start, end) {
 					.Some(u) => dst.Push(MysqlValue.Uint(u))
-					.None => dst.Push(MysqlValue.Text(if end == start {
-						""
-					} else {
-						String.FromBytes(payload[start..end])
-					}))
+					.None => dst.Push(SliceTextValue(payload, start, end))
 				}
 			} else {
 				match ParseI64Slice(payload, start, end) {
 					.Some(v) => dst.Push(MysqlValue.Int(v))
-					.None => dst.Push(MysqlValue.Text(if end == start {
-						""
-					} else {
-						String.FromBytes(payload[start..end])
-					}))
+					.None => dst.Push(SliceTextValue(payload, start, end))
 				}
 			}
 		} else if ct == MYSQL_TYPE_FLOAT || ct == MYSQL_TYPE_DOUBLE {
 			match ParseF64Slice(payload, start, end) {
 				.Some(f) => dst.Push(MysqlValue.Float(f))
-				.None => dst.Push(MysqlValue.Text(if end == start {
-					""
-				} else {
-					String.FromBytes(payload[start..end])
-				}))
+				.None => dst.Push(SliceTextValue(payload, start, end))
 			}
-		} else if IsBinaryColumn(col) {
-			let out = List[U8].WithCapacity(flen)
-			if flen > 0 {
-				out.AppendSlice(payload[start..end])
-			}
-			dst.Push(MysqlValue.Bytes(out))
 		} else {
-			dst.Push(MysqlValue.Text(if end == start {
-				""
-			} else {
-				String.FromBytes(payload[start..end])
-			}))
+			dst.Push(SliceTextValue(payload, start, end))
 		}
 		i += 1
 	}

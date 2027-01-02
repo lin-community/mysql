@@ -1,0 +1,310 @@
+@file:When(BuildTarget.HAS_NET)
+
+def MysqlConn {
+	fun SendSslRequest(var self, cfg: MysqlConfig, clientCaps: U32, seq: U8) -> Unit ! MysqlError {
+		// MySQL protocol v10 TLS upgrade: SSLRequest packet (plaintext) followed by
+		// the TLS 1.3 handshake, then HandshakeResponse41 over the encrypted stream.
+		let sslReq: List[U8] = List[U8].WithCapacity(32)
+		WriteU32Le(sslReq, clientCaps)
+		WriteU32Le(sslReq, DEFAULT_MAX_PACKET_SIZE)
+		sslReq.Push(cfg.charset)
+		let zeros = Array[U8, 23].Zero()
+		sslReq.AppendSlice(zeros.AsSlice())
+		_ = try self.SendPayload(sslReq, seq)
+		self.UpgradeTls(cfg)
+	}
+
+	fun HandleCachingSha2FullAuth(var self, cfg: MysqlConfig, activeNonce: List[U8], nextSeq: U8) -> Unit ! MysqlError {
+		// Over TLS the secure channel sends the NUL-terminated password directly
+		// (MySQL secure-transport full-auth), without RSA public key retrieval.
+		if self.stream.IsTls() {
+			let clearPw = StringToBytes(cfg.password)
+			clearPw.Push(0 as U8)
+			_ = try self.SendPayload(clearPw, nextSeq)
+			return .Ok(.())
+		}
+		// Plaintext TCP full-auth would fetch an unverified RSA public key from the
+		// server, enabling MITM key substitution; require explicit opt-in.
+		if !cfg.allowPublicKeyRetrieval {
+			return .Err(MysqlError.New(
+				.Auth,
+				"mysql: auth: caching_sha2_password full authentication over plaintext TCP requires RSA public key retrieval, which is disabled by default; enable TLS or explicitly set allowPublicKeyRetrieval=true",
+			))
+		}
+		// Request server RSA public key for plaintext TCP full-auth.
+		let reqKey: List[U8] = [CACHING_SHA2_REQUEST_PUBLIC_KEY]
+		_ = try self.SendPayload(reqKey, nextSeq)
+		let keyRes = try self.RecvPayload()
+		let keyPkt = keyRes.0
+		let keySeq = keyRes.1
+		if keyPkt.Len() == 0 {
+			return .Err(MysqlError.New(.Auth, "mysql: auth: empty RSA public key packet"))
+		}
+		if keyPkt[0] == 0xFF as U8 {
+			return .Err(ParseServerErr(keyPkt))
+		}
+		let keyMore = try ParseAuthMoreData(keyPkt)
+		let pem = BytesToString(keyMore.data)
+		let seed = try GenerateOaepSeed20()
+		let encrypted = try EncryptCachingSha2PasswordWithSeed(pem, cfg.password, activeNonce, seed)
+		let encSeq = (keySeq as I64 + 1 & 0xFF) as U8
+		_ = try self.SendPayload(encrypted, encSeq)
+		.Ok(.())
+	}
+
+	fun HandleAuthMoreData(
+		var self,
+		cfg: MysqlConfig,
+		activePlugin: String,
+		activeNonce: List[U8],
+		pkt: List[U8],
+		nextSeq: U8,
+	) -> Unit ! MysqlError {
+		let more = try ParseAuthMoreData(pkt)
+		if activePlugin == AUTH_PLUGIN_CACHING_SHA2 && more.data.Len() == 1 {
+			if more.data[0] == CACHING_SHA2_FAST_AUTH_SUCCESS {
+				// Server immediately follows with OK_Packet on next read.
+				return .Ok(.())
+			}
+			if more.data[0] == CACHING_SHA2_PERFORM_FULL_AUTH {
+				return self.HandleCachingSha2FullAuth(cfg, activeNonce, nextSeq)
+			}
+		}
+		.Err(MysqlError.New(.Auth, "mysql: auth: unexpected AuthMoreData for plugin '" + activePlugin + "'"))
+	}
+
+	fun PerformHandshake(var self, cfg: MysqlConfig) -> Unit ! MysqlError {
+		if HasNulByte(cfg.user) {
+			return .Err(MysqlError.New(.InvalidConfig, "mysql: username must not contain embedded NUL bytes"))
+		}
+		if HasNulByte(cfg.database) {
+			return .Err(MysqlError.New(.InvalidConfig, "mysql: database name must not contain embedded NUL bytes"))
+		}
+		self.nextSeq = 0 as U8
+		let initRes = try self.RecvPayload()
+		let initPkt = initRes.0
+		let initSeq = initRes.1
+
+		if initPkt.Len() > 0 && initPkt[0] == 0xFF as U8 {
+			return .Err(ParseServerErr(initPkt))
+		}
+		let hs = try ParseInitialHandshakeV10(initPkt)
+
+		self.serverVersion = hs.serverVersion
+		self.connectionId = hs.connectionId
+		self.UpdateStatusFlags(hs.statusFlags)
+
+		let desiredCaps = CLIENT_LONG_PASSWORD | CLIENT_LONG_FLAG | CLIENT_PROTOCOL_41 | CLIENT_TRANSACTIONS |
+			CLIENT_SECURE_CONNECTION | CLIENT_MULTI_RESULTS | CLIENT_PS_MULTI_RESULTS |
+			CLIENT_PLUGIN_AUTH | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA | CLIENT_DEPRECATE_EOF
+		var clientCaps = (desiredCaps & hs.capabilityFlags) | CLIENT_PROTOCOL_41 | CLIENT_LONG_PASSWORD
+		if cfg.database.Len() > 0 && (hs.capabilityFlags & CLIENT_CONNECT_WITH_DB) != 0 as U32 {
+			clientCaps = clientCaps | CLIENT_CONNECT_WITH_DB
+		}
+		var respSeq = (initSeq as I64 + 1 & 0xFF) as U8
+		if cfg.tlsEnabled {
+			if (hs.capabilityFlags & CLIENT_SSL) == 0 as U32 {
+				return .Err(MysqlError.New(
+					.Protocol,
+					"mysql: tls: server does not advertise CLIENT_SSL; refusing plaintext downgrade",
+				))
+			}
+			clientCaps = clientCaps | CLIENT_SSL
+			try self.SendSslRequest(cfg, clientCaps, respSeq)
+			respSeq = (respSeq as I64 + 1 & 0xFF) as U8
+		}
+		self.capabilities = clientCaps
+		self.deprecateEof = (clientCaps & CLIENT_DEPRECATE_EOF) != 0 as U32
+
+		var activePlugin = if hs.authPluginName.Len() > 0 {
+			hs.authPluginName
+		} else {
+			AUTH_PLUGIN_NATIVE
+		}
+		var activeNonce = hs.authPluginData
+		let initialAuthResp = try ComputePluginAuthResponse(activePlugin, cfg.password, activeNonce)
+
+		let resp = HandshakeResponse41{
+			capabilityFlags: clientCaps
+			maxPacketSize: DEFAULT_MAX_PACKET_SIZE
+			characterSet: cfg.charset
+			username: cfg.user
+			authResponse: initialAuthResp
+			database: cfg.database
+			authPluginName: activePlugin
+		}
+		_ = try self.SendPayload(EncodeHandshakeResponse41(resp), respSeq)
+
+		var rounds: I64 = 0
+		for rounds < MAX_AUTH_ROUNDS {
+			rounds += 1
+			let replyRes = try self.RecvPayload()
+			let pkt = replyRes.0
+			let srvSeq = replyRes.1
+			let nextSeq = (srvSeq as I64 + 1 & 0xFF) as U8
+
+			if pkt.Len() == 0 {
+				return .Err(MysqlError.New(.Auth, "mysql: auth: empty packet from server"))
+			}
+			let tag = pkt[0]
+			if tag == 0x00 as U8 {
+				// Authenticated (OK_Packet)
+				if let .Ok(ok) = ParseOkPacket(pkt, true) {
+					self.UpdateStatusFlags(ok.statusFlags)
+				}
+				return .Ok(.())
+			}
+			if tag == 0xFF as U8 {
+				return .Err(ParseServerErr(pkt))
+			}
+			if tag == 0xFE as U8 {
+				// AuthSwitchRequest
+				let sw = try ParseAuthSwitchRequest(pkt)
+				activePlugin = sw.pluginName
+				activeNonce = sw.authPluginData
+				let switchResp = try ComputePluginAuthResponse(activePlugin, cfg.password, activeNonce)
+				_ = try self.SendPayload(switchResp, nextSeq)
+				continue
+			}
+			if tag == 0x01 as U8 {
+				try self.HandleAuthMoreData(cfg, activePlugin, activeNonce, pkt, nextSeq)
+				continue
+			}
+			return .Err(MysqlError.New(.Auth, "mysql: auth: unexpected packet header during authentication"))
+		}
+		.Err(MysqlError.New(.Auth, "mysql: auth: exceeded maximum authentication rounds"))
+	}
+
+	fun ReadExpectedEof(var self) -> Unit ! MysqlError {
+		let pktRes = try self.RecvPayload()
+		let pkt = pktRes.0
+		if pkt.Len() == 0 {
+			return .Err(MysqlError.New(.Protocol, "mysql: expected EOF packet, got empty"))
+		}
+		if pkt[0] == 0xFF as U8 {
+			return .Err(ParseServerErr(pkt))
+		}
+		if pkt[0] != 0xFE as U8 {
+			return .Err(MysqlError.New(.Protocol, "mysql: expected EOF packet (0xFE)"))
+		}
+		if let .Ok(eof) = ParseEofPacket(pkt) {
+			self.UpdateStatusFlags(eof.statusFlags)
+		}
+		.Ok(.())
+	}
+
+	fun ParseRowTerminatorStatus(self, rp: List[U8]) -> U16 {
+		if self.deprecateEof {
+			if let .Ok(ok) = ParseOkPacket(rp, true) {
+				return ok.statusFlags
+			}
+		}
+		if let .Ok(eof) = ParseEofPacket(rp) {
+			return eof.statusFlags
+		}
+		0 as U16
+	}
+
+	fun IsRowTerminator(self, rp: List[U8]) -> Bool {
+		if rp.Len() == 0 || rp[0] != 0xFE as U8 {
+			return false
+		}
+		if self.deprecateEof {
+			return rp.Len() < MAX_PACKET_LEN
+		}
+		rp.Len() < 9
+	}
+
+	fun DrainResultSet(var self, colCountPkt: List[U8]) -> U16 ! MysqlError {
+		let colCountRes = try ReadLenEncInt(colCountPkt, 0)
+		if colCountRes.0 == 0u64 || colCountRes.0 > 65535u64 {
+			return .Err(MysqlError.New(.Protocol, "mysql: invalid result column count"))
+		}
+		let colCount = colCountRes.0 as I64
+		var i: I64 = 0
+		for i < colCount {
+			_ = try self.RecvPayload()
+			i += 1
+		}
+		if !self.deprecateEof {
+			try self.ReadExpectedEof()
+		}
+		for {
+			let rowRes = try self.RecvPayload()
+			let rp = rowRes.0
+			if rp.Len() == 0 {
+				return .Err(MysqlError.New(.Protocol, "mysql: empty packet while draining rows"))
+			}
+			if rp[0] == 0xFF as U8 {
+				return .Err(ParseServerErr(rp))
+			}
+			if self.IsRowTerminator(rp) {
+				let st = self.ParseRowTerminatorStatus(rp)
+				self.UpdateStatusFlags(st)
+				return .Ok(st)
+			}
+		}
+		.Ok(0 as U16)
+	}
+
+	fun DrainSingleResult(var self) -> U16 ! MysqlError {
+		let firstRes = try self.RecvPayload()
+		let pkt = firstRes.0
+		if pkt.Len() == 0 {
+			return .Err(MysqlError.New(.Protocol, "mysql: empty response packet while draining multi-result"))
+		}
+		if pkt[0] == 0xFF as U8 {
+			return .Err(ParseServerErr(pkt))
+		}
+		if pkt[0] == 0x00 as U8 {
+			let ok = try ParseOkPacket(pkt, true)
+			self.UpdateStatusFlags(ok.statusFlags)
+			return .Ok(ok.statusFlags)
+		}
+		self.DrainResultSet(pkt)
+	}
+
+	fun DrainMoreResults(var self, initialStatus: U16) -> Unit ! MysqlError {
+		var status = initialStatus
+		for (status & SERVER_MORE_RESULTS_EXISTS) != 0 as U16 {
+			status = try self.DrainSingleResult()
+		}
+		.Ok(.())
+	}
+
+	fun ReadExecResponse(var self) -> ExecResult ! MysqlError {
+		let firstRes = try self.RecvPayload()
+		let pkt = firstRes.0
+		if pkt.Len() == 0 {
+			return .Err(MysqlError.New(.Protocol, "mysql: empty response packet"))
+		}
+		if pkt[0] == 0xFF as U8 {
+			return .Err(ParseServerErr(pkt))
+		}
+		if pkt[0] == 0x00 as U8 {
+			let ok = try ParseOkPacket(pkt, true)
+			self.UpdateStatusFlags(ok.statusFlags)
+			try self.DrainMoreResults(ok.statusFlags)
+			return .Ok(ExecResult{
+				affectedRows: ok.affectedRows
+				lastInsertId: ok.lastInsertId
+				statusFlags: self.statusFlags
+				warnings: ok.warnings
+				info: ok.info
+			})
+		}
+		if pkt[0] == 0xFB as U8 {
+			return .Err(MysqlError.New(.Unsupported, "mysql: LOCAL INFILE is not supported"))
+		}
+		// Unexpected result set for Exec: drain columns, rows, and any additional result sets.
+		let endStatus = try self.DrainResultSet(pkt)
+		try self.DrainMoreResults(endStatus)
+		.Ok(ExecResult{
+			affectedRows: 0 as U64
+			lastInsertId: 0 as U64
+			statusFlags: self.statusFlags
+			warnings: 0 as U16
+			info: ""
+		})
+	}
+}
