@@ -1,0 +1,499 @@
+//! Permanent negative, security, and boundary tests for wire framing, packet limits,
+//! ERR_Packet SQLSTATE propagation, handshake/auth rejections, bad length-encoded ints,
+//! and loopback mock-server disconnect/reconnect pool recovery.
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import core.atomic
+import smart_socket
+import std.net
+import std.sync
+import std.testing
+import std.time
+
+fun BuildSecurityErrPayload(code: U16, sqlState: String, msg: String, protocol41: Bool) -> List[U8] {
+	let out: List[U8] = [0xFFu8]
+	WriteU16Le(out, code)
+	if protocol41 && sqlState.Len() == 5 {
+		out.Push(b'#')
+		out.AppendSlice(sqlState.Bytes())
+	}
+	if msg.Len() > 0 {
+		out.AppendSlice(msg.Bytes())
+	}
+	out
+}
+
+fun BuildHandshakeWithPlugin(protoVer: U8, pluginName: String) -> List[U8] {
+	let hs: List[U8] = [protoVer]
+	WriteNulString(hs, "8.4.0-fault")
+	WriteU32Le(hs, 77u32)
+	hs.AppendSlice("12345678".Bytes())
+	hs.Push(0u8)
+	let caps = CLIENT_LONG_PASSWORD | CLIENT_PROTOCOL_41 | CLIENT_TRANSACTIONS | CLIENT_SECURE_CONNECTION |
+		CLIENT_PLUGIN_AUTH | CLIENT_DEPRECATE_EOF
+	WriteU16Le(hs, (caps & 0xFFFFu32) as U16)
+	hs.Push(DEFAULT_CHARSET)
+	WriteU16Le(hs, SERVER_STATUS_AUTOCOMMIT)
+	WriteU16Le(hs, ((caps >> 16u32) & 0xFFFFu32) as U16)
+	hs.Push(21u8)
+	for _ in 0..10 {
+		hs.Push(0u8)
+	}
+	hs.AppendSlice("abcdefghijkl".Bytes())
+	hs.Push(0u8)
+	WriteNulString(hs, pluginName)
+	hs
+}
+
+@Test
+fun TestSecurityMalformedFramingTruncatedHeadersAndSeqMismatch(t: ^testing.Test) {
+	// 1. Truncated 0/1/2/3-byte headers and negative/OOB offsets fail closed.
+	let empty: List[U8] = []
+	t.Assert(DecodeSinglePacket(empty, 0).IsErr(), "0-byte packet must fail")
+	t.Assert(DecodeSinglePacket([1u8], 0).IsErr(), "1-byte header must fail")
+	t.Assert(DecodeSinglePacket([1u8, 0u8], 0).IsErr(), "2-byte header must fail")
+	t.Assert(DecodeSinglePacket([1u8, 0u8, 0u8], 0).IsErr(), "3-byte header must fail")
+	t.Assert(DecodeSinglePacket([0u8, 0u8, 0u8, 0u8], -1).IsErr(), "negative offset must fail")
+	t.Assert(DecodeSinglePacket([0u8, 0u8, 0u8, 0u8], 5).IsErr(), "OOB offset must fail")
+	t.Assert(DecodePacketSpan(empty.AsSlice(), 0).IsErr(), "0-byte span must fail")
+	t.Assert(DecodePacketSpan([2u8, 0u8, 0u8].AsSlice(), 0).IsErr(), "3-byte span header must fail")
+	t.Assert(DecodePacketSpan([4u8, 0u8, 0u8, 0u8, 0xAAu8, 0xBBu8].AsSlice(), 0).IsErr(), "truncated body must fail")
+
+	// 2. Multi-packet missing empty terminator chunk fails closed.
+	let missingTerm: List[U8] = [4u8, 0u8, 0u8, 0u8, 1u8, 2u8, 3u8, 4u8]
+	match DecodePacketPayloadWithMaxChunk(missingTerm, 0, 4) {
+		.Ok(_) => t.Fail("expected missing terminator chunk to fail")
+		.Err(e) => t.Equal(e.kind, MysqlErrorKind.Protocol)
+	}
+
+	// 3. Sequence-ID mismatch across wraparound (255 -> 1 instead of 0) fails closed.
+	let wrapped = EncodePacketWithMaxChunk([1u8, 2u8, 3u8, 4u8, 5u8], 255u8, 4)
+	t.Equal(wrapped[3], 255u8)
+	t.Equal(wrapped[8 + 3], 0u8)
+	let badWrap = SliceBytes(wrapped, 0, wrapped.Len())
+	badWrap.Set(8 + 3, 1u8)
+	match DecodePacketPayloadWithMaxChunk(badWrap, 0, 4) {
+		.Ok(_) => t.Fail("expected wraparound sequence mismatch to fail")
+		.Err(e) => t.Equal(e.kind, MysqlErrorKind.Protocol)
+	}
+
+	// 4. smart_socket ReadBuffer partial header preserves cursor; truncated payload waits.
+	let proto = MySqlPacketProtocol(64)
+	var rb = smart_socket.ReadBuffer.New(64, 256)
+	t.Assert(rb.Append([0x05u8, 0x00u8, 0x00u8].AsSlice()).IsOk())
+	let decPartial = t.AssertOk(proto.decode(var rb))
+	t.Assert(decPartial.IsNone(), "3-byte partial header must return None")
+	t.Equal(rb.ReadableLen(), 3, "partial header must not consume bytes")
+	t.Assert(rb.Append([0x01u8, 0x11u8, 0x22u8].AsSlice()).IsOk())
+	let decHalfBody = t.AssertOk(proto.decode(var rb))
+	t.Assert(decHalfBody.IsNone(), "incomplete body must return None")
+	t.Equal(rb.ReadableLen(), 6, "incomplete body must not consume bytes")
+}
+
+@Test
+fun TestSecurityOversizedPacketLimitRejection(t: ^testing.Test) {
+	// 1. MySqlPacketProtocol rejects 65B and 0xFFFFFF headers before allocation.
+	let proto = MySqlPacketProtocol(64)
+	var rbOver = smart_socket.ReadBuffer.New(64, 256)
+	t.Assert(rbOver.Append([65u8, 0u8, 0u8, 0u8].AsSlice()).IsOk())
+	match proto.decode(var rbOver) {
+		.Ok(_) => t.Fail("expected 65B packet to exceed 64B limit")
+		.Err(e) => t.Equal(e.kind, smart_socket.SocketErrorKind.LimitExceeded)
+	}
+
+	let rbRef = box smart_socket.ReadBuffer.New(64, 256)
+	t.Assert((*rbRef).Append([0xFFu8, 0xFFu8, 0xFFu8, 0u8].AsSlice()).IsOk())
+	let seen = box atomic.I64.New(0)
+	match DecodeMySqlPacketsZeroCopy(rbRef, 64, (seq, body) => {
+		_ = seq
+		_ = body
+		_ = (*seen).FetchAdd(1)
+		.Ok(.())
+	}) {
+		.Ok(_) => t.Fail("expected 16MiB header to exceed 64B limit")
+		.Err(e) => t.Equal(e.kind, smart_socket.SocketErrorKind.LimitExceeded)
+	}
+	t.Equal((*seen).Load(), 0, "callback must not run on oversized packet")
+
+	// 2. Encode rejects payload larger than maxPacketBytes.
+	var encOut: List[U8] = []
+	let bigFrame = PacketFrame{ sequenceId: 0u8; payload: MakeByteRange(0, 65) }
+	match proto.encode(bigFrame, var encOut) {
+		.Ok(_) => t.Fail("expected oversized encode to fail")
+		.Err(e) => t.Equal(e.kind, smart_socket.SocketErrorKind.LimitExceeded)
+	}
+
+	// 3. Loopback MysqlConn.ConnectWithMaxPayload rejects oversized server response and closes conn.
+	let listener = t.AssertOk(net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)))
+	let port = listener.Port() as I64
+	let done = Channel[Unit].New(1)
+	_ = spawn {
+		var l = listener
+		if let .Ok(s0) = l.Accept() {
+			var s = s0
+			s.SetReadTimeout(time.Duration.FromMillis(5000))
+			s.SetWriteTimeout(time.Duration.FromMillis(5000))
+			MockSendPacket(s, BuildMockInitialHandshakeV10Payload(), 0u8)
+			_ = MockReadOnePacket(s)
+			MockSendPacket(s, BuildMockOkPayload(0u64, 0u64), 2u8)
+			_ = MockReadOnePacket(s)
+			// Reply with 512-byte payload when client limit is 192 bytes.
+			MockSendPacket(s, MakeByteRange(1, 512), 1u8)
+			time.SleepMillis(20)
+			s.Close()
+		}
+		l.Close()
+		_ = done.TrySend(.())
+	}
+	var conn = t.AssertOk(MysqlConn.ConnectWithMaxPayload(MysqlConfig.New("127.0.0.1", port, "root", "", "testdb"), 192))
+	match conn.Exec("SELECT 1") {
+		.Ok(_) => t.Fail("expected oversized response packet to fail")
+		.Err(e) => t.Equal(e.kind, MysqlErrorKind.LimitExceeded)
+	}
+	t.Assert(conn.IsClosed(), "oversized packet must close connection")
+	_ = done.RecvTimeoutMs(5000)
+}
+
+@Test
+fun TestSecurityErrPacketSqlStateParsingAndLoopbackPropagation(t: ^testing.Test) {
+	// 1. Unit parsing of ERR_Packet variants & invalid inputs.
+	t.Assert(ParseErrPacket([], true).IsErr(), "empty ERR must fail")
+	t.Assert(ParseErrPacket([0xFFu8, 0x10u8], true).IsErr(), "2-byte ERR must fail")
+	t.Assert(ParseErrPacket([0x00u8, 0x10u8, 0x04u8], true).IsErr(), "non-0xFF ERR must fail")
+
+	let err41 = t.AssertOk(ParseErrPacket(BuildSecurityErrPayload(1146u16, "42S02", "Table 'app.missing' doesn't exist", true), true))
+	t.Equal(err41.errorCode, 1146u16)
+	t.Equal(err41.sqlState, "42S02")
+	t.Equal(err41.message, "Table 'app.missing' doesn't exist")
+	let wrapped = MysqlError.FromErrPacket(err41)
+	t.Equal(wrapped.kind, MysqlErrorKind.Server)
+	t.Assert(wrapped.IsServerError())
+	t.Equal(wrapped.ToString(), "ERROR 1146 (42S02): Table 'app.missing' doesn't exist")
+
+	let err320 = t.AssertOk(ParseErrPacket(BuildSecurityErrPayload(1045u16, "28000", "Access denied", false), false))
+	t.Equal(err320.errorCode, 1045u16)
+	t.Equal(err320.sqlState, "")
+	t.Equal(err320.message, "Access denied")
+
+	// 2. Loopback propagation during handshake (1045/28000), Exec (1062/23000), Query (1146/42S02),
+	//    verifying pool keeps connection reusable after server ERR_Packet.
+	let listener = t.AssertOk(net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)))
+	let port = listener.Port() as I64
+	let stop = box atomic.Bool.New(false)
+	let connCount = box atomic.I64.New(0)
+	let wg = sync.WaitGroup.New()
+	wg.Add(1)
+	_ = spawn {
+		var l = listener
+		for !(*stop).Load() {
+			match l.Accept() {
+				.Ok(s0) => {
+					let cid = (*connCount).FetchAdd(1) + 1
+					wg.Add(1)
+					_ = spawn {
+						var s = s0
+						s.SetReadTimeout(time.Duration.FromMillis(5000))
+						s.SetWriteTimeout(time.Duration.FromMillis(5000))
+						if cid == 1 {
+							// Immediate server ERR during initial handshake.
+							MockSendPacket(
+								s,
+								BuildSecurityErrPayload(1045u16, "28000", "Access denied for user", true),
+								0u8,
+							)
+							time.SleepMillis(10)
+							s.Close()
+							wg.Done()
+							return
+						}
+						MockSendPacket(s, BuildMockInitialHandshakeV10Payload(), 0u8)
+						if let .Ok(_) = MockReadOnePacket(s) {
+							MockSendPacket(s, BuildMockOkPayload(0u64, 0u64), 2u8)
+							for {
+								match MockReadOnePacket(s) {
+									.Ok(pkt) => {
+										if pkt.Len() == 0 || pkt[0] == COM_QUIT {
+											break
+										}
+										if pkt[0] == COM_PING {
+											MockSendPacket(s, BuildMockOkPayload(0u64, 0u64), 1u8)
+										} else if pkt[0] == COM_QUERY {
+											let sql = String.FromBytes(pkt[1..pkt.Len()])
+											if sql == "INSERT DUP" {
+												MockSendPacket(
+													s,
+													BuildSecurityErrPayload(1062u16, "23000", "Duplicate entry", true),
+													1u8,
+												)
+											} else if sql == "SELECT MISSING" {
+												MockSendPacket(
+													s,
+													BuildSecurityErrPayload(1146u16, "42S02", "No such table", true),
+													1u8,
+												)
+											} else {
+												MockSendPacket(s, BuildMockOkPayload(1u64, 42u64), 1u8)
+											}
+										}
+									}
+									.Err(_) => break
+								}
+							}
+						}
+						s.Close()
+						wg.Done()
+					}
+				}
+				.Err(_) => break
+			}
+		}
+		l.Close()
+		wg.Done()
+	}
+
+	let cfg = MysqlConfig.New("127.0.0.1", port, "root", "", "testdb")
+	match MysqlConn.Connect(cfg) {
+		.Ok(c) => {
+			var cc = c
+			cc.Close()
+			t.Fail("expected handshake ERR_Packet to fail")
+		}
+		.Err(e) => {
+			t.Equal(e.kind, MysqlErrorKind.Server)
+			t.Equal(e.code, 1045u16)
+			t.Equal(e.sqlState, "28000")
+		}
+	}
+
+	var pool = MysqlPool.NewWithLimits(cfg, 2, 2)
+	match pool.Exec("INSERT DUP") {
+		.Ok(_) => t.Fail("expected duplicate key ERR")
+		.Err(e) => {
+			t.Equal(e.kind, MysqlErrorKind.Server)
+			t.Equal(e.code, 1062u16)
+			t.Equal(e.sqlState, "23000")
+		}
+	}
+	t.Equal(pool.IdleCount(), 1, "server ERR should return healthy conn to pool")
+	match pool.Query("SELECT MISSING") {
+		.Ok(_) => t.Fail("expected missing table ERR")
+		.Err(e) => {
+			t.Equal(e.kind, MysqlErrorKind.Server)
+			t.Equal(e.code, 1146u16)
+			t.Equal(e.sqlState, "42S02")
+		}
+	}
+	let okRes = t.AssertOk(pool.Exec("INSERT OK"))
+	t.Equal(okRes.lastInsertId, 42u64)
+	t.Equal((*connCount).Load(), 2, "pool must reuse single healthy connection across server errors")
+
+	pool.Close()
+	(*stop).Store(true)
+	if let .Ok(w0) = net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port as U16)) {
+		var wake = w0
+		wake.Close()
+	}
+	wg.Wait()
+}
+
+@Test
+fun TestSecurityTruncatedHandshakeUnsupportedAuthAndBadLenEnc(t: ^testing.Test) {
+	// 1. Truncated / bad InitialHandshakeV10 payloads.
+	t.Assert(ParseInitialHandshakeV10([]).IsErr(), "empty handshake")
+	t.Assert(ParseInitialHandshakeV10(MakeByteRange(10, 15)).IsErr(), "15B short handshake")
+	match ParseInitialHandshakeV10(BuildHandshakeWithPlugin(9u8, AUTH_PLUGIN_NATIVE)) {
+		.Ok(_) => t.Fail("expected protocol version 9 to fail")
+		.Err(e) => t.Equal(e.kind, MysqlErrorKind.Unsupported)
+	}
+	// Handshake with 0xFF ERR header parses SQLSTATE.
+	match ParseInitialHandshakeV10(BuildSecurityErrPayload(1040u16, "08004", "Too many connections", true)) {
+		.Ok(_) => t.Fail("expected 0xFF handshake error")
+		.Err(e) => {
+			t.Equal(e.kind, MysqlErrorKind.Server)
+			t.Equal(e.code, 1040u16)
+			t.Equal(e.sqlState, "08004")
+		}
+	}
+	// Unterminated version string & truncated salt part 1 & truncated extended fields.
+	t.Assert(ParseInitialHandshakeV10(MakeByteRange(0x30, 24)).IsErr(), "bad protoVer/unterminated")
+	let noNulVer: List[U8] = [10u8]
+	noNulVer.AppendSlice("8.4.0-no-nul-terminator".Bytes())
+	t.Assert(ParseInitialHandshakeV10(noNulVer).IsErr(), "unterminated serverVersion must fail")
+	let truncExt: List[U8] = [
+		10u8, b'8', 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 0u8, 0xFFu8,
+		0xFFu8, 45u8,
+	]
+	t.Assert(ParseInitialHandshakeV10(truncExt).IsErr(), "truncated extended fields must fail")
+
+	// 2. Unsupported auth plugins fail closed both directly and over loopback handshake.
+	let nonce = StringToBytes("12345678901234567890")
+	match ComputePluginAuthResponse("auth_gssapi_client", "pw", nonce) {
+		.Ok(_) => t.Fail("expected unsupported auth plugin to fail")
+		.Err(e) => t.Equal(e.kind, MysqlErrorKind.Unsupported)
+	}
+	match ComputePluginAuthResponse(AUTH_PLUGIN_CLEAR, "pw", nonce) {
+		.Ok(_) => t.Fail("expected mysql_clear_password to fail")
+		.Err(e) => t.Equal(e.kind, MysqlErrorKind.Auth)
+	}
+	let listener = t.AssertOk(net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)))
+	let port = listener.Port() as I64
+	let done = Channel[Unit].New(1)
+	_ = spawn {
+		var l = listener
+		if let .Ok(s0) = l.Accept() {
+			var s = s0
+			MockSendPacket(s, BuildHandshakeWithPlugin(10u8, "mysql_old_password"), 0u8)
+			time.SleepMillis(20)
+			s.Close()
+		}
+		l.Close()
+		_ = done.TrySend(.())
+	}
+	match MysqlConn.Connect(MysqlConfig.New("127.0.0.1", port, "root", "pw", "db")) {
+		.Ok(c) => {
+			var cc = c
+			cc.Close()
+			t.Fail("expected unsupported initial handshake plugin to fail")
+		}
+		.Err(e) => t.Equal(e.kind, MysqlErrorKind.Unsupported)
+	}
+	_ = done.RecvTimeoutMs(5000)
+
+	// 3. Bad length-encoded ints, bad OK/EOF/ColDef/StmtPrepareOk, and bad BinaryRow.
+	let badIntBufs: List[List[U8]] = [
+		[],
+		[0xFBu8],
+		[0xFFu8],
+		[0xFCu8],
+		[0xFCu8, 0x01u8],
+		[0xFDu8, 0x01u8, 0x02u8],
+		[0xFEu8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8],
+	]
+	for b in badIntBufs {
+		t.Assert(ReadLenEncInt(b, 0).IsErr())
+		t.Assert(ReadLenEncIntSlice(b.AsSlice(), 0).IsErr())
+		t.Assert(ReadLenEncSpan(b.AsSlice(), 0).IsErr())
+	}
+	t.Assert(ReadLenEncInt([1u8], -1).IsErr())
+	t.Assert(ReadLenEncInt([1u8], 2).IsErr())
+	t.Assert(ParseOkPacket([0x00u8, 0x00u8], true).IsErr())
+	t.Assert(ParseEofPacket([0xFEu8, 0u8, 0u8, 0u8]).IsErr())
+	t.Assert(ParseStmtPrepareOk([0x00u8, 1u8, 0u8, 0u8, 0u8]).IsErr())
+	t.Assert(ParseColumnDefinition41([3u8, b'd', b'e', b'f']).IsErr())
+	let col0 = t.AssertOk(ParseColumnDefinition41(BuildMockColDef("v", MYSQL_TYPE_LONGLONG, 63u16, 0u16)))
+	t.Assert(DecodeBinaryRow([0x01u8, 0x00u8], [col0]).IsErr(), "non-0x00 binary row header")
+	t.Assert(DecodeBinaryRow([0x00u8], [col0]).IsErr(), "truncated NULL bitmap")
+	t.Assert(DecodeBinaryRow([0x00u8, 0x00u8, 1u8, 2u8, 3u8], [col0]).IsErr(), "truncated LONGLONG")
+}
+
+@Test
+fun TestSecurityLoopbackDisconnectReconnectAndPoolRecovery(t: ^testing.Test) {
+	// Mock server connection sequence:
+	// - Conn 1: serves query 1 OK, then closes abruptly on next packet (simulating dead idle conn on Ping).
+	// - Conn 2: accepts query 2 and closes TCP abruptly mid-query before replying (simulating mid-flight drop).
+	// - Conn 3: healthy connection serving subsequent queries cleanly.
+	let listener = t.AssertOk(net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)))
+	let port = listener.Port() as I64
+	let stop = box atomic.Bool.New(false)
+	let connSeq = box atomic.I64.New(0)
+	let wg = sync.WaitGroup.New()
+	wg.Add(1)
+	_ = spawn {
+		var l = listener
+		for !(*stop).Load() {
+			match l.Accept() {
+				.Ok(s0) => {
+					let cid = (*connSeq).FetchAdd(1) + 1
+					wg.Add(1)
+					_ = spawn {
+						var s = s0
+						s.SetReadTimeout(time.Duration.FromMillis(5000))
+						s.SetWriteTimeout(time.Duration.FromMillis(5000))
+						MockSendPacket(s, BuildMockInitialHandshakeV10Payload(), 0u8)
+						if let .Ok(_) = MockReadOnePacket(s) {
+							MockSendPacket(s, BuildMockOkPayload(0u64, 0u64), 2u8)
+							var handled: I64 = 0
+							for {
+								match MockReadOnePacket(s) {
+									.Ok(pkt) => {
+										if pkt.Len() == 0 || pkt[0] == COM_QUIT {
+											break
+										}
+										if cid == 1 && handled >= 1 {
+											// Drop cached idle connection when Ping arrives.
+											break
+										}
+										if cid == 2 && pkt[0] == COM_QUERY {
+											// Drop mid-query without sending a reply.
+											break
+										}
+										if pkt[0] == COM_PING {
+											MockSendPacket(s, BuildMockOkPayload(0u64, 0u64), 1u8)
+										} else if pkt[0] == COM_QUERY {
+											handled += 1
+											MockSendPacket(s, [1u8], 1u8)
+											MockSendPacket(
+												s,
+												BuildMockColumnDefPayload("cid", MYSQL_TYPE_VAR_STRING),
+												2u8,
+											)
+											MockSendPacket(s, BuildMockTextRowPayload(["conn-" + cid.ToString()]), 3u8)
+											let eof = BuildMockOkPayload(0u64, 0u64)
+											eof.Set(0, 0xFEu8)
+											MockSendPacket(s, eof, 4u8)
+										}
+									}
+									.Err(_) => break
+								}
+							}
+						}
+						s.Close()
+						wg.Done()
+					}
+				}
+				.Err(_) => break
+			}
+		}
+		l.Close()
+		wg.Done()
+	}
+
+	let cfg = MysqlConfig.New("127.0.0.1", port, "root", "", "recover")
+	var pool = MysqlPool.NewWithLimits(cfg, 2, 2)
+
+	// Query 1 uses Conn 1 and returns it to idle cache.
+	let r1 = t.AssertOk(pool.Query("SELECT 1"))
+	t.Equal(t.AssertOk(r1.rows[0].GetString(0)), "conn-1")
+	t.Equal(pool.IdleCount(), 1)
+	t.Equal(pool.ActiveCount(), 0)
+
+	// Query 2: pool tries idle Conn 1 -> Ping fails (EOF) -> pool discards Conn 1 & dials Conn 2 ->
+	// Conn 2 drops mid-query -> pool returns error and discards Conn 2 cleanly (no active leak).
+	match pool.Query("SELECT 2") {
+		.Ok(_) => t.Fail("expected mid-query disconnect on Conn 2 to fail")
+		.Err(e) => t.Assert(
+			e.kind == .Io || e.kind == .Protocol || e.kind == .Closed,
+			"unexpected err: " + e.ToString(),
+		)
+	}
+	t.Equal(pool.ActiveCount(), 0, "failed mid-query conn must not leak active slot")
+	t.Equal(pool.IdleCount(), 0, "failed mid-query conn must not be cached idle")
+
+	// Query 3 & 4: pool dials healthy Conn 3 and reuses it across consecutive queries.
+	let r3 = t.AssertOk(pool.Query("SELECT 3"))
+	t.Equal(t.AssertOk(r3.rows[0].GetString(0)), "conn-3")
+	let r4 = t.AssertOk(pool.Query("SELECT 4"))
+	t.Equal(t.AssertOk(r4.rows[0].GetString(0)), "conn-3")
+	t.Equal(pool.IdleCount(), 1)
+	t.Equal(pool.ActiveCount(), 0)
+	t.Equal((*connSeq).Load(), 3, "expected exactly 3 connections across disconnect/reconnect recovery")
+
+	pool.Close()
+	(*stop).Store(true)
+	if let .Ok(w0) = net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port as U16)) {
+		var wake = w0
+		wake.Close()
+	}
+	wg.Wait()
+}

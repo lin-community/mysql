@@ -24,32 +24,39 @@
   - 类型化 `MysqlValue`（`Null`、`Bool`、`Int`、`Uint`、`Float`、`Text`、`Bytes`）与 `MysqlRow` 读取器（`GetString`、`GetI64`、`GetU64`、`GetF64`、`GetBool`、`GetBytes`、`IsNull` 及 `*ByName` 变体）。
   - `MysqlPool`：带借出健康检查（`Ping`）与未提交事务自动回滚的可复用连接池。
 
-## 近期变更（`0.3.3`）
+## 近期变更（`0.3.7`）
 
-- 将小端线协议原语（`WriteU{16,24,32,64}Le`、`ReadU{16,24,32,64}Le`、`WriteLenEncInt`）由逐整数 `fixed` GC 钉住替换为零钉住 `@NoGC` 实现，并为 `HasNulByte` / `ReadNulString` 引入 `@NoGC` 64 位 SWAR NUL 扫描。
-- 新增零分配增量 API（`0 breaking`）：`MysqlFieldSpan`、`DecodeTextRowSpansInto`、`DecodeTextRowInto`、`ReadLenEncIntSlice`、`ReadLenEncSpan`、`EncodePacketInto`、`EncodePacketWithMaxChunkInto`、`DecodePacketSpan`、`EncodeComQueryInto`、`EncodeComStmtExecuteInto`。
-- 为 `MysqlConn` 新增可复用 `writeBuf`、零分配 4 字节包头解析与原地接收缓冲区压缩，并移除 `MysqlPool` 锁路径中的全部 `box` 堆分配。
+- 将 `MysqlPoolConn` 内部二进制信号量（`src/db_pool_adapter.lin`）由 `Channel[Bool].New(1)` 迁移至 `Channel[Unit].New(1)`（`TrySend(.())`），公开 API 保持 `0 breaking`（`lin semver-check --rev 0.3.6`）。
+- 新增永久安全、边界与故障注入测试集（`src/security_fault_test.lin`），覆盖截断/畸形包分帧、序号回绕失配、超限包长度拒绝（`MySqlPacketProtocol` 与 `MysqlConn.ConnectWithMaxPayload`）、`ERR_Packet` SQLSTATE 解析与回环透传、截断握手 / 不支持认证插件 / 畸形 `lenenc_int` 拒收，以及回环断连重连与连接池自愈。
+- 刷新依赖锁文件（`smart-socket 0.2.10`、`sql-builder 0.1.6`），并更新 CI 至 Lin `0.22.0`（`--include-tests`、`--opt speed`、`--race`、`--ubsan`）。
 
-## 基准测试（`Lin 0.22.0-rc.1`，Apple M6 `aarch64-macos`）
+## 基准测试（`Lin 0.22.0`，`aarch64-macos`）
 
-测试命令：`lin bench . --samples 5 --time 200ms`：
+在 `Lin 0.22.0` 下使用 `lin bench --opt speed --time 100ms --samples 3 .` 实测：
 
-| 基准项 | `0.3.2` 基线 | `0.3.3` | 吞吐（`0.3.3`） | 分配（`0.3.3`） | 加速比 |
-|---|---:|---:|---:|---:|---:|
-| `BenchDecodeTextRowSpansInto` 对比 `BenchDecodeTextRow` | 597.3 ns（3 allocs） | **41.8 ns** | **774.8 MB/s** | **0 B / 0** | **14.29×** |
-| `BenchPacketEncodeDecodeInto` 对比 `BenchPacketEncodeDecode` | 1.4 us（4 allocs） | **169.3 ns** | **22.53 GB/s** | **0 B / 0** | **8.27×** |
-| `BenchLenEncSpanRoundTrip` 对比 `BenchLenEncRoundTrip` | 48.0 us（255 allocs） | **7.6 us** | **901.9 MB/s** | **0 B / 0** | **6.32×** |
-| `BenchEncodeComStmtExecuteInto` | — | **410.7 ns** | **125.4 MB/s** | **0 B / 0** | 零分配 |
-| `BenchDecodeTextRow` | 597.3 ns | **497.1 ns** | **65.2 MB/s** | 160 B / 3 | **1.20×** |
-| `BenchLenEncRoundTrip` | 48.0 us | **43.2 us** | **159.6 MB/s** | 8.0 KB / 257 | **1.11×** |
-| `BenchPlainTransportWrite1KB` | 766.1 ns | **735.3 ns** | **1.30 GB/s** | **0 B / 0** | **1.04×** |
-| `BenchMySqlPacketProtocolZeroCopyDecode` | 198.4 ns | **195.3 ns** | **449.3 MB/s** | 16 B / 1 | **1.02×** |
+| 基准项 | 中位数（`0.3.7`） | 吞吐 | 分配/次 |
+|---|---:|---:|---:|
+| `BenchPacketEncodeDecodeInto` | **142.1 ns** | **26.85 GB/s** | **0 B / 0** |
+| `BenchDecodeTextRowSpansInto` | **43.5 ns** | **745.2 MB/s** | **0 B / 0** |
+| `BenchLenEncSpanRoundTrip` | **9.4 us** | **733.1 MB/s** | **0 B / 0** |
+| `BenchEncodeComStmtExecuteInto` | **304.5 ns** | **169.1 MB/s** | **0 B / 0** |
+| `BenchMySqlPacketProtocolZeroCopyDecode` | **192.5 ns** | **455.8 MB/s** | 16 B / 1 |
+| `BenchPlainTransportWrite1KB` | **1.2 us** | **834.8 MB/s** | **0 B / 0** |
+| `BenchCachingSha2AuthScramble` | **1.0 us** | **18.9 MB/s** | 80 B / 2 |
+| `BenchDecodeTextRow` | **540.8 ns** | **60.0 MB/s** | 160 B / 3 |
+| `BenchPacketEncodeDecode` | **2.1 us** | **1.85 GB/s** | 8.1 KB / 4 |
+| `BenchLenEncRoundTrip` | **39.0 us** | **176.5 MB/s** | 8.0 KB / 256 |
+
+### 并发压力与故障注入验证
+
+- 已在 `aarch64-macos`（`Lin 0.22.0`，`--opt speed`）执行 63 秒 8 并发（6 个协议编解码+故障注入协程 + 2 个回环 `MysqlPool` 协程）持续压力与故障注入测试：完成 **59,359,771** 次有效操作（**942,215 ops/s**，**105.17 MB/s**）、**58,591,182** 次故障注入并 100% 干净恢复（截断包头、序号失配、超大 `lenenc_str` 分配炸弹、`ERR_Packet` SQLSTATE、非法握手、查询中/空闲 TCP 断连）、**26,469** 次回环连接重建，峰值 RSS **47.3 MiB**，**0** 非预期错误/崩溃/泄漏。
+- 说明：24 小时 `x86_64-linux` 长稳浸泡测试尚未执行。
 
 ## 安装
 
 ```toml
 [dependencies]
-"lin-community/mysql" = "0.3.3"
+"lin-community/mysql" = "0.3.7"
 ```
 
 ```bash

@@ -4,19 +4,19 @@
 
 import db
 
-/// Creates an unlocked capacity-1 `Channel[Bool]` binary semaphore for per-connection locking.
-fun NewDbConnLock() -> Channel[Bool] {
-	let ch = Channel[Bool].New(1)
-	_ = ch <- true
+/// Creates an unlocked capacity-1 `Channel[Unit]` binary semaphore for per-connection locking.
+fun NewDbConnLock() -> Channel[Unit] {
+	let ch = Channel[Unit].New(1)
+	_ = ch.TrySend(.())
 	ch
 }
 
-fun AcquireDbConnLock(ch: Channel[Bool]) {
+fun AcquireDbConnLock(ch: Channel[Unit]) {
 	_ = <-ch
 }
 
-fun ReleaseDbConnLock(ch: Channel[Bool]) {
-	_ = ch <- true
+fun ReleaseDbConnLock(ch: Channel[Unit]) {
+	_ = ch.TrySend(.())
 }
 
 struct MysqlConnState {
@@ -28,7 +28,7 @@ struct MysqlConnState {
 pub struct MysqlPoolConn {
 	pool: ^MysqlPool
 	state: ^MysqlConnState
-	lock: Channel[Bool]
+	lock: Channel[Unit]
 	limits: db.DbLimits
 }
 

@@ -24,32 +24,39 @@ Pure-Lin MySQL wire protocol client (v10 / 4.1+ / 8.0 / 8.4) with a unified `Pla
   - Typed `MysqlValue` (`Null`, `Bool`, `Int`, `Uint`, `Float`, `Text`, `Bytes`) and `MysqlRow` getters (`GetString`, `GetI64`, `GetU64`, `GetF64`, `GetBool`, `GetBytes`, `IsNull`, plus `*ByName` variants).
   - `MysqlPool`: reusable connection pool with automatic health check (`Ping`) on checkout.
 
-## Recent Changes (`0.3.3`)
+## Recent Changes (`0.3.7`)
 
-- Replaced per-integer `fixed` GC-pinning in little-endian wire primitives (`WriteU{16,24,32,64}Le`, `ReadU{16,24,32,64}Le`, `WriteLenEncInt`) with zero-pin `@NoGC` helpers and added `@NoGC` 64-bit SWAR NUL scanning (`HasNulByte`, `ReadNulString`).
-- Added additive zero-allocation wire APIs (`0 breaking`): `MysqlFieldSpan`, `DecodeTextRowSpansInto`, `DecodeTextRowInto`, `ReadLenEncIntSlice`, `ReadLenEncSpan`, `EncodePacketInto`, `EncodePacketWithMaxChunkInto`, `DecodePacketSpan`, `EncodeComQueryInto`, and `EncodeComStmtExecuteInto`.
-- Added reusable `MysqlConn.writeBuf`, zero-alloc 4-byte packet-header parsing, in-place receive-buffer compaction, and zero-`box` `MysqlPool` mutex paths.
+- Migrated `MysqlPoolConn` internal binary semaphore (`src/db_pool_adapter.lin`) from `Channel[Bool].New(1)` to `Channel[Unit].New(1)` (`TrySend(.())`) with `0` breaking public API changes (`lin semver-check --rev 0.3.6`).
+- Added permanent security, boundary, and fault-injection tests (`src/security_fault_test.lin`) covering truncated/malformed packet framing, wraparound sequence-ID mismatch, oversized packet limit rejection (`MySqlPacketProtocol` & `MysqlConn.ConnectWithMaxPayload`), `ERR_Packet` SQLSTATE parsing & loopback propagation, truncated handshake / unsupported auth plugin / malformed `lenenc_int` rejections, and loopback disconnect/reconnect pool recovery.
+- Refreshed dependencies (`smart-socket 0.2.10`, `sql-builder 0.1.6`) and updated CI for Lin `0.22.0` (`--include-tests`, `--opt speed`, `--race`, `--ubsan`).
 
-## Benchmarks (`Lin 0.22.0-rc.1`, Apple M6 `aarch64-macos`)
+## Benchmarks (`Lin 0.22.0`, `aarch64-macos`)
 
-Measured with `lin bench . --samples 5 --time 200ms`:
+Measured on `Lin 0.22.0` with `lin bench --opt speed --time 100ms --samples 3 .`:
 
-| Benchmark | `0.3.2` Baseline | `0.3.3` | Throughput (`0.3.3`) | Allocs (`0.3.3`) | Speedup |
-|---|---:|---:|---:|---:|---:|
-| `BenchDecodeTextRowSpansInto` vs `BenchDecodeTextRow` | 597.3 ns (3 allocs) | **41.8 ns** | **774.8 MB/s** | **0 B / 0** | **14.29×** |
-| `BenchPacketEncodeDecodeInto` vs `BenchPacketEncodeDecode` | 1.4 us (4 allocs) | **169.3 ns** | **22.53 GB/s** | **0 B / 0** | **8.27×** |
-| `BenchLenEncSpanRoundTrip` vs `BenchLenEncRoundTrip` | 48.0 us (255 allocs) | **7.6 us** | **901.9 MB/s** | **0 B / 0** | **6.32×** |
-| `BenchEncodeComStmtExecuteInto` | — | **410.7 ns** | **125.4 MB/s** | **0 B / 0** | zero-alloc |
-| `BenchDecodeTextRow` | 597.3 ns | **497.1 ns** | **65.2 MB/s** | 160 B / 3 | **1.20×** |
-| `BenchLenEncRoundTrip` | 48.0 us | **43.2 us** | **159.6 MB/s** | 8.0 KB / 257 | **1.11×** |
-| `BenchPlainTransportWrite1KB` | 766.1 ns | **735.3 ns** | **1.30 GB/s** | **0 B / 0** | **1.04×** |
-| `BenchMySqlPacketProtocolZeroCopyDecode` | 198.4 ns | **195.3 ns** | **449.3 MB/s** | 16 B / 1 | **1.02×** |
+| Benchmark | Median (`0.3.7`) | Throughput | Allocs/op |
+|---|---:|---:|---:|
+| `BenchPacketEncodeDecodeInto` | **142.1 ns** | **26.85 GB/s** | **0 B / 0** |
+| `BenchDecodeTextRowSpansInto` | **43.5 ns** | **745.2 MB/s** | **0 B / 0** |
+| `BenchLenEncSpanRoundTrip` | **9.4 us** | **733.1 MB/s** | **0 B / 0** |
+| `BenchEncodeComStmtExecuteInto` | **304.5 ns** | **169.1 MB/s** | **0 B / 0** |
+| `BenchMySqlPacketProtocolZeroCopyDecode` | **192.5 ns** | **455.8 MB/s** | 16 B / 1 |
+| `BenchPlainTransportWrite1KB` | **1.2 us** | **834.8 MB/s** | **0 B / 0** |
+| `BenchCachingSha2AuthScramble` | **1.0 us** | **18.9 MB/s** | 80 B / 2 |
+| `BenchDecodeTextRow` | **540.8 ns** | **60.0 MB/s** | 160 B / 3 |
+| `BenchPacketEncodeDecode` | **2.1 us** | **1.85 GB/s** | 8.1 KB / 4 |
+| `BenchLenEncRoundTrip` | **39.0 us** | **176.5 MB/s** | 8.0 KB / 256 |
+
+### Stress & Fault-Injection Validation
+
+- Executed a 63-second concurrent stress and fault-injection run on `aarch64-macos` (`Lin 0.22.0`, `--opt speed`, 8 concurrent workers: 6 wire codec + fault-injection workers and 2 loopback `MysqlPool` workers): **59,359,771** valid ops (**942,215 ops/s**, **105.17 MB/s**), **58,591,182** injected & cleanly recovered faults (truncated framing, sequence-ID mismatch, allocation-bomb `lenenc_str`, `ERR_Packet` SQLSTATE, bad handshakes, mid-query/idle TCP disconnects), **26,469** mock-server connections, **47.3 MiB** peak RSS, and **0** unexpected errors/panics/leaks.
+- Note: a 24-hour `x86_64-linux` soak test has not yet been run.
 
 ## Installation
 
 ```toml
 [dependencies]
-"lin-community/mysql" = "0.3.3"
+"lin-community/mysql" = "0.3.7"
 ```
 
 ```bash
